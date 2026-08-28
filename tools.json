@@ -1,0 +1,89 @@
+{
+  "web_search": {
+    "description": "Search the open web for up-to-date information and return ranked result snippets.",
+    "domain": "web",
+    "tags": ["search", "read"],
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string",
+          "description": "The search query."
+        },
+        "num_results": {
+          "type": "integer",
+          "description": "Maximum number of results to return (default 5)."
+        }
+      },
+      "required": ["query"]
+    }
+  },
+  "fetch_url": {
+    "description": "Fetch a specific web page and return its readable text content.",
+    "domain": "web",
+    "tags": ["fetch", "read", "hop"],
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": "string",
+          "description": "The fully-qualified URL to fetch."
+        }
+      },
+      "required": ["url"]
+    }
+  },
+  "kb_search": {
+    "description": "Semantic search over the private/internal knowledge base; returns matching passages with their source ids.",
+    "domain": "knowledge",
+    "tags": ["search", "rag", "read"],
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string",
+          "description": "Natural-language query to retrieve relevant passages."
+        },
+        "top_k": {
+          "type": "integer",
+          "description": "Number of passages to return (default 5)."
+        }
+      },
+      "required": ["query"]
+    }
+  },
+  "search_files": {
+    "description": "Search a codebase or filesystem for files and lines matching a pattern (grep/find).",
+    "domain": "code",
+    "tags": ["search", "files", "read"],
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "pattern": {
+          "type": "string",
+          "description": "The text or regular-expression pattern to search for."
+        },
+        "path": {
+          "type": "string",
+          "description": "Directory to scope the search to (default: repository root)."
+        }
+      },
+      "required": ["pattern"]
+    }
+  },
+  "calculator": {
+    "description": "Evaluate an arithmetic or mathematical expression and return the numeric result.",
+    "domain": "math",
+    "tags": ["compute"],
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "expression": {
+          "type": "string",
+          "description": "The expression to evaluate, e.g. '(1280*0.18) + 42'."
+        }
+      },
+      "required": ["expression"]
+    }
+  }
+}
