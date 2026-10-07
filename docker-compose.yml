@@ -1,5 +1,5 @@
-# d:\PythonProjects\DataToolbox\docker-compose.yml
-version: '3.8'
+# LMDataTools - docker-compose.yml
+# Run from the repo root: docker-compose up --build   (web UI on http://localhost:8910)
 services:
   webapp:
     build: .
@@ -7,11 +7,12 @@ services:
     ports:
       - "8910:8910"
     volumes:
+      # Generated datasets, job metadata and user_settings.json
       - ./jobs:/app/jobs
+      # Editable catalogs, mounted read-only so changes apply without a rebuild
       - ./personas.json:/app/personas.json:ro
       - ./topics.json:/app/topics.json:ro
     env_file:
       - .env
     environment:
       - TZ=America/Los_Angeles
-
