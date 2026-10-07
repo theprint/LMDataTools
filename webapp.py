@@ -104,6 +104,8 @@ class DataBirdConfig(BaseModel):
     use_persona: bool = False
     persona_name: Optional[str] = None
     save_interval: int = 250
+    eval_split_enabled: bool = False
+    eval_split_ratio: float = 0.05
     llm_settings: Optional[LLMSettings] = None
 
 class DataWriterConfig(BaseModel):
@@ -113,6 +115,8 @@ class DataWriterConfig(BaseModel):
     temperature: float = 0.8
     add_summary: bool = False
     dataset_name: str = "my-writer-dataset"
+    eval_split_enabled: bool = False
+    eval_split_ratio: float = 0.05
     llm_settings: Optional[LLMSettings] = None
 
 class DataQAConfig(BaseModel):
@@ -495,7 +499,12 @@ async def run_tool_subprocess(tool_name: str, job_id: str, config: dict):
                 f.write(f"Process exited with code: {process.returncode}\n\n")
                 f.write(f"STDOUT:\n{chr(10).join(stdout_data)}\n\n")
                 f.write(f"STDERR:\n{chr(10).join(stderr_data)}")
-    
+
+        # Keep the job list capped as new jobs land, if retention is enabled.
+        # Never deletes a running job (see enforce_job_retention), so this is
+        # safe to call unconditionally on every completion.
+        enforce_job_retention()
+
     except Exception as e:
         active_processes.pop(job_id, None)
         update_job_status(job_id, "failed", 0)
@@ -504,6 +513,7 @@ async def run_tool_subprocess(tool_name: str, job_id: str, config: dict):
             f.write(f"Type: {type(e).__name__}\n")
             import traceback
             f.write(f"Traceback:\n{traceback.format_exc()}")
+        enforce_job_retention()
 
 # ============================================================================
 # API Endpoints
@@ -637,6 +647,8 @@ async def run_datapersona(
     export_alpaca: bool = Form(False),
     save_interval: int = Form(...),
     dataset_name: str = Form(...),
+    eval_split_enabled: bool = Form(False),
+    eval_split_ratio: float = Form(0.05),
     llm_settings: str = Form(...),
     files: List[UploadFile] = File(...)
 ):
@@ -650,6 +662,10 @@ async def run_datapersona(
         "save_interval": save_interval,
         "export_alpaca": export_alpaca,
         "dataset_name": dataset_name,
+        "eval_split_enabled": eval_split_enabled,
+        "eval_split_ratio": eval_split_ratio,
+        "llm_concurrency": get_global_pref("llm_concurrency", 8),
+        "decontamination_enabled": get_global_pref("decontamination_enabled", False),
         "files": [file.filename for file in files],
         "llm_settings": json.loads(llm_settings)
     }
@@ -685,6 +701,8 @@ async def run_databird(config: DataBirdConfig, background_tasks: BackgroundTasks
     config_dict["job_id"] = job_id
     config_dict["output_path"] = output_path
     config_dict["output_format"] = get_global_pref("preferred_output_format", "alpaca")
+    config_dict["llm_concurrency"] = get_global_pref("llm_concurrency", 8)
+    config_dict["decontamination_enabled"] = get_global_pref("decontamination_enabled", False)
 
     job_dir = create_job_workspace(job_id, "databird", config.dataset_name, config_dict)
 
@@ -710,6 +728,8 @@ async def run_datawriter(config: DataWriterConfig, background_tasks: BackgroundT
     job_id = generate_job_id()
     config_dict = config.dict()
     config_dict["job_id"] = job_id
+    config_dict["llm_concurrency"] = get_global_pref("llm_concurrency", 8)
+    config_dict["decontamination_enabled"] = get_global_pref("decontamination_enabled", False)
 
     job_dir = create_job_workspace(job_id, "datawriter", config.dataset_name, config_dict)
 
@@ -726,6 +746,8 @@ async def run_dataqa(
     manual_perspectives: str = Form(""),
     use_persona: bool = Form(False),
     persona_name: Optional[str] = Form(None),
+    eval_split_enabled: bool = Form(False),
+    eval_split_ratio: float = Form(0.05),
     llm_settings: str = Form(...),
     files: List[UploadFile] = File(default=[])
 ):
@@ -758,20 +780,31 @@ async def run_dataqa(
         "confidence_threshold": confidence_threshold,
         "use_persona": use_persona,
         "persona_name": persona_name,
+        "eval_split_enabled": eval_split_enabled,
+        "eval_split_ratio": eval_split_ratio,
         "job_id": job_id,
         "output_format": get_global_pref("preferred_output_format", "alpaca"),
+        "llm_concurrency": get_global_pref("llm_concurrency", 8),
+        "decontamination_enabled": get_global_pref("decontamination_enabled", False),
         "llm_settings": json.loads(llm_settings)
     }
-    
-    # Parse manual perspectives if provided. Only override auto_perspectives when
-    # a non-empty list is supplied — the JS sends "[]" whenever auto is on, and
-    # treating that as manual mode produced 0 perspectives at run time.
-    if manual_perspectives.strip():
+
+    # Parse manual perspectives ONLY when the user actually chose manual mode.
+    # The manual_perspectives textarea is persisted per-tool in the browser's
+    # localStorage (not per-job), so it can still hold content left over from a
+    # completely unrelated previous dataset even when auto-generate is checked.
+    # Gating on auto_perspectives (the explicit checkbox value) rather than on
+    # "is this field non-empty" is what prevents that stale content from
+    # silently overriding an auto-generate request — this was a real bug:
+    # a leftover manual perspective set (e.g. "someone with anxiety" from a
+    # prior mental-health dataset) got submitted for an unrelated later job
+    # because the field merely being non-empty was treated as an implicit
+    # request for manual mode.
+    if not auto_perspectives and manual_perspectives.strip():
         try:
             parsed_mp = json.loads(manual_perspectives)
             if parsed_mp:
                 config_dict["manual_perspectives"] = parsed_mp
-                config_dict["auto_perspectives"] = False
         except:
             pass
 
@@ -805,6 +838,8 @@ async def run_datathink(
     think_mode: str = Form("insert_reasoning"),
     use_persona: bool = Form(False),
     persona_name: Optional[str] = Form(None),
+    eval_split_enabled: bool = Form(False),
+    eval_split_ratio: float = Form(0.05),
     llm_settings: str = Form(...),
     file: UploadFile = File(...)
 ):
@@ -820,6 +855,10 @@ async def run_datathink(
         "think_mode": think_mode,
         "use_persona": use_persona,
         "persona_name": persona_name,
+        "eval_split_enabled": eval_split_enabled,
+        "eval_split_ratio": eval_split_ratio,
+        "llm_concurrency": get_global_pref("llm_concurrency", 8),
+        "decontamination_enabled": get_global_pref("decontamination_enabled", False),
         "import_path": "import",
         "job_id": job_id,
         "llm_settings": json.loads(llm_settings)
@@ -857,6 +896,8 @@ async def run_dataconvo(
     round_weights: str = Form(...),
     use_persona: bool = Form(False),
     persona_name: Optional[str] = Form(None),
+    eval_split_enabled: bool = Form(False),
+    eval_split_ratio: float = Form(0.05),
     llm_settings: str = Form(...),
     file: UploadFile = File(...)
 ):
@@ -868,6 +909,10 @@ async def run_dataconvo(
         "round_weights": json.loads(round_weights),
         "use_persona": use_persona,
         "persona_name": persona_name,
+        "eval_split_enabled": eval_split_enabled,
+        "eval_split_ratio": eval_split_ratio,
+        "llm_concurrency": get_global_pref("llm_concurrency", 8),
+        "decontamination_enabled": get_global_pref("decontamination_enabled", False),
         "file": file.filename,
         "llm_settings": json.loads(llm_settings)
     }
@@ -897,6 +942,8 @@ async def run_reformat(
     background_tasks: BackgroundTasks,
     dataset_name: str = Form(...),
     target_format: str = Form(...),
+    eval_split_enabled: bool = Form(False),
+    eval_split_ratio: float = Form(0.05),
     llm_settings: str = Form(...),
     file: UploadFile = File(...)
 ):
@@ -905,6 +952,8 @@ async def run_reformat(
     config_dict = {
         "dataset_name": dataset_name,
         "target_format": target_format,
+        "eval_split_enabled": eval_split_enabled,
+        "eval_split_ratio": eval_split_ratio,
         "file": file.filename,
         "llm_settings": json.loads(llm_settings)
     }
@@ -931,6 +980,8 @@ async def run_datamix(
     max_instruction_length: int = Form(4000),
     min_output_length: int = Form(10),
     max_output_length: int = Form(4000),
+    eval_split_enabled: bool = Form(False),
+    eval_split_ratio: float = Form(0.05),
     llm_settings: str = Form("{}"),
     files: List[UploadFile] = File(default=[]),
 ):
@@ -951,6 +1002,9 @@ async def run_datamix(
         "max_instruction_length": max_instruction_length,
         "min_output_length": min_output_length,
         "max_output_length": max_output_length,
+        "eval_split_enabled": eval_split_enabled,
+        "eval_split_ratio": eval_split_ratio,
+        "decontamination_enabled": get_global_pref("decontamination_enabled", False),
         "llm_settings": json.loads(llm_settings) if llm_settings else {},
         "job_id": job_id,
         "output_format": get_global_pref("preferred_output_format", "alpaca"),
@@ -981,6 +1035,8 @@ async def run_datadoubler(
     allow_negative: bool = Form(True),
     use_persona: bool = Form(False),
     persona_name: str = Form(""),
+    eval_split_enabled: bool = Form(False),
+    eval_split_ratio: float = Form(0.05),
     llm_settings: str = Form("{}"),
     file: Optional[UploadFile] = File(None),
 ):
@@ -998,6 +1054,10 @@ async def run_datadoubler(
         "allow_negative": bool(allow_negative),
         "use_persona":    bool(use_persona),
         "persona_name":   persona_name,
+        "eval_split_enabled": eval_split_enabled,
+        "eval_split_ratio":   eval_split_ratio,
+        "llm_concurrency": get_global_pref("llm_concurrency", 8),
+        "decontamination_enabled": get_global_pref("decontamination_enabled", False),
         "llm_settings":   json.loads(llm_settings) if llm_settings else {},
         "job_id":         job_id,
         "output_format":  get_global_pref("preferred_output_format", "alpaca"),
@@ -1114,6 +1174,69 @@ async def cancel_job(job_id: str):
     return {"job_id": job_id, "status": "cancelled"}
 
 
+def _list_jobs_sorted_newest_first():
+    """Return [(job_id, status), ...] for every valid job directory, newest
+    first. job_id is a YYYYMMDD_HHMMSS timestamp, so a plain string sort
+    already gives chronological order."""
+    entries = []
+    for job_id in os.listdir(JOBS_DIR):
+        job_dir = os.path.join(JOBS_DIR, job_id)
+        metadata_file = os.path.join(job_dir, "metadata.json")
+        if os.path.isdir(job_dir) and os.path.exists(metadata_file):
+            try:
+                with open(metadata_file) as f:
+                    status = json.load(f).get("status", "unknown")
+                entries.append((job_id, status))
+            except Exception:
+                continue
+    entries.sort(key=lambda pair: pair[0], reverse=True)
+    return entries
+
+
+def _compute_retention_deletions(keep_count: int):
+    """Job ids that retention would delete for a given keep_count.
+
+    A currently-running job is never a deletion candidate, no matter how old
+    it is — it stays until it finishes, and only then counts against the
+    limit on a later pass.
+    """
+    entries = _list_jobs_sorted_newest_first()
+    beyond_keep_window = entries[keep_count:]
+    return [job_id for job_id, status in beyond_keep_window if status != "running"]
+
+
+def enforce_job_retention():
+    """Delete the oldest job directories beyond the configured retention
+    count. No-op unless job_retention_enabled is on. Returns the number of
+    jobs deleted."""
+    if not get_global_pref("job_retention_enabled", False):
+        return 0
+    keep_count = int(get_global_pref("job_retention_count", 20))
+    to_delete = _compute_retention_deletions(keep_count)
+    for job_id in to_delete:
+        job_dir = os.path.join(JOBS_DIR, job_id)
+        try:
+            shutil.rmtree(job_dir)
+            active_jobs.pop(job_id, None)
+        except Exception as e:
+            print(f"[retention] Failed to delete job {job_id}: {e}")
+    if to_delete:
+        print(f"[retention] Deleted {len(to_delete)} job(s) beyond retention count {keep_count}.")
+    return len(to_delete)
+
+
+@app.get("/api/settings/job_retention_preview")
+async def retention_preview(count: int = 20):
+    """How many jobs currently exist, and how many a given retention count
+    would delete right now — used by the Preferences UI to warn the user
+    before they enable/lower retention and lose access to older job files."""
+    entries = _list_jobs_sorted_newest_first()
+    return {
+        "total_jobs": len(entries),
+        "would_delete": len(_compute_retention_deletions(count)),
+    }
+
+
 @app.get("/api/jobs")
 async def list_jobs():
     """List all jobs."""
@@ -1155,14 +1278,27 @@ async def get_global_prefs():
         "include_reasoning_output": False,
         "default_temperature": 0.7,
         "default_save_interval": 250,
+        "llm_concurrency": 8,
+        "decontamination_enabled": False,
+        "job_retention_enabled": False,
+        "job_retention_count": 20,
     }
     stored = settings.get("_global_prefs", {})
     return {**defaults, **stored}
 
 @app.post("/api/settings/global/prefs")
 async def save_global_prefs(prefs: dict):
-    """Save global user preferences."""
+    """Save global user preferences.
+
+    If job retention is (now) enabled, enforcement runs immediately — the
+    frontend is expected to have already warned the user and gotten
+    confirmation via /api/settings/job_retention_preview before calling this
+    when enabling retention would delete existing jobs.
+    """
     save_user_settings("_global_prefs", prefs)
+    if prefs.get("job_retention_enabled"):
+        deleted = enforce_job_retention()
+        return {"status": "success", "jobs_deleted": deleted}
     return {"status": "success"}
 
 @app.get("/api/debug/llm")

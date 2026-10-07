@@ -430,7 +430,37 @@ let currentTool = null;
 
         // Make app title clickable to return to overview
         document.getElementById('app-header').querySelector('h1').addEventListener('click', showOverviewPage);
-        
+
+        // ── Shared "validation split" fields, reused across every tool's config
+        // form (only one form is ever in the DOM at a time, so the ids are safe
+        // to reuse the same way save_interval already is). Off by default; a 5%
+        // ratio is pre-filled since that's what most runs want once enabled.
+        function evalSplitFieldsHTML() {
+            return `
+                <div class="form-group">
+                    <div class="checkbox-group">
+                        <input type="checkbox" id="eval_split_enabled" onchange="window.toggleEvalSplitRatio()">
+                        <label for="eval_split_enabled">Hold out a validation split</label>
+                    </div>
+                    <p style="color: #8a93a2; font-size: 12px; margin-top: 5px;">Sets aside a portion of the finished dataset as a separate eval file instead of training on all of it.</p>
+                </div>
+                <div class="form-group" id="eval_split_ratio_group" style="display: none;">
+                    <label for="eval_split_ratio">Validation Split Ratio</label>
+                    <input type="number" id="eval_split_ratio" step="0.01" min="0.01" max="0.5" value="0.05">
+                </div>
+            `;
+        }
+
+        function initEvalSplitToggle() {
+            window.toggleEvalSplitRatio = () => {
+                const checkbox = document.getElementById('eval_split_enabled');
+                const group = document.getElementById('eval_split_ratio_group');
+                if (!checkbox || !group) return;
+                group.style.display = checkbox.checked ? 'block' : 'none';
+            };
+            window.toggleEvalSplitRatio();
+        }
+
         // Show configuration for selected tool
         async function showToolConfig(tool, skipRestore = false) {
             const configContent = document.getElementById('config-content');
@@ -496,9 +526,11 @@ let currentTool = null;
                             <label>Save Interval</label>
                             <input type="number" id="save_interval" value="250">
                         </div>
+                        ${evalSplitFieldsHTML()}
                     `;
                     formHTML += await buildPersonaSelector();
                     newConfigContent.innerHTML = formHTML;
+                    initEvalSplitToggle();
 
                     // Toggle handler for DataBird manual perspectives
                     window.toggleDataBirdPerspectives = () => {
@@ -549,8 +581,10 @@ let currentTool = null;
                         </div>
                         <p style="color: #8a93a2; font-size: 12px; margin-top: 5px;">If checked, a summary will be generated for each document.</p>
                     </div>
+                    ${evalSplitFieldsHTML()}
                 `;
                 newConfigContent.innerHTML = formHTML;
+                initEvalSplitToggle();
 
                 // Initialize noUiSlider for post length
                 const postLengthSlider = document.getElementById('post-length-slider');
@@ -626,9 +660,11 @@ let currentTool = null;
                             <label>Confidence Threshold</label>
                             <input type="number" step="0.01" id="confidence_threshold" value="0.68">
                         </div>
+                        ${evalSplitFieldsHTML()}
                     `;
                     formHTML += await buildPersonaSelector();
                     newConfigContent.innerHTML = formHTML;
+                    initEvalSplitToggle();
 
                     const fileInput = newConfigContent.querySelector('#files');
                     if (fileInput) {
@@ -653,6 +689,13 @@ let currentTool = null;
                         const manualPerspectivesGroup = document.getElementById('manual_perspectives_group');
                         if (autoPerspectivesCheckbox.checked) {
                             manualPerspectivesGroup.style.display = 'none';
+                            // Belt-and-suspenders: the backend now trusts this checkbox rather
+                            // than "is the textarea non-empty", but clearing it too means a
+                            // perspective set left over from a completely different dataset
+                            // (restored from localStorage) can never linger unseen and get
+                            // submitted by accident.
+                            const manualPerspectivesTextarea = document.getElementById('manual_perspectives');
+                            if (manualPerspectivesTextarea) manualPerspectivesTextarea.value = '';
                         } else {
                             manualPerspectivesGroup.style.display = 'block';
                         }
@@ -712,9 +755,11 @@ let currentTool = null;
                                 <input type="hidden" id="max_output_length" value="${defaultMaxOutput}">
                             </div>
                         </div>
+                        ${evalSplitFieldsHTML()}
                     `;
                     newConfigContent.innerHTML = formHTML;
-                    
+                    initEvalSplitToggle();
+
                     // Initialize instruction length slider
                     const instructionSlider = document.getElementById('instruction-length-slider');
                     const minInstructionInput = document.getElementById('min_instruction_length');
@@ -819,9 +864,11 @@ let currentTool = null;
                             <label>Save Interval</label>
                             <input type="number" id="save_interval" value="100">
                         </div>
+                        ${evalSplitFieldsHTML()}
                     `;
                     formHTML += await buildPersonaSelector();
                     newConfigContent.innerHTML = formHTML;
+                    initEvalSplitToggle();
                     // Add event listener for the slider to update a hidden input or a variable
                     const slider = document.getElementById('round_weights_slider');
                     slider.addEventListener('input', () => {
@@ -849,8 +896,10 @@ let currentTool = null;
                                 <option value="qa">Q&A (question/answer)</option>
                             </select>
                         </div>
+                        ${evalSplitFieldsHTML()}
                     `;
                     newConfigContent.innerHTML = formHTML;
+                    initEvalSplitToggle();
                     break;
 
                 case 'datathink':
@@ -909,9 +958,11 @@ let currentTool = null;
                             <label>Save Interval</label>
                             <input type="number" id="save_interval" value="50">
                         </div>
+                        ${evalSplitFieldsHTML()}
                     `;
                     formHTML += await buildPersonaSelector();
                     newConfigContent.innerHTML = formHTML;
+                    initEvalSplitToggle();
                     break;
 
                 case 'datadoubler':
@@ -950,9 +1001,11 @@ let currentTool = null;
                             </div>
                             <p style="color: #8a93a2; font-size: 12px; margin-top: 5px;">When enabled, the LLM may occasionally flip the question (e.g. "what NOT to do") if that produces a realistic variant. The variant answer is always generated fresh from the variant question.</p>
                         </div>
+                        ${evalSplitFieldsHTML()}
                     `;
                     formHTML += await buildPersonaSelector();
                     newConfigContent.innerHTML = formHTML;
+                    initEvalSplitToggle();
                     break;
             }
 
@@ -1053,10 +1106,13 @@ let currentTool = null;
                             <input type="checkbox" id="export_alpaca" ${defaults.EXPORT_ALPACA ? 'checked' : ''}>
                             <label>Export Alpaca format (from best replies)</label>
                         </div>
+                        <p style="color: #8a93a2; font-size: 12px; margin-top: 5px;">The validation split below only applies to this Alpaca export.</p>
                     </div>
+                    ${evalSplitFieldsHTML()}
                 `;
                 const formContainer = document.getElementById('datapersona-form-content');
                 formContainer.innerHTML = formContent;
+                initEvalSplitToggle();
 
                 // Add event listener to update description on change
                 const personaSelect = formContainer.querySelector('#persona');
@@ -1172,6 +1228,16 @@ let currentTool = null;
 
         // ── Form-state persistence ────────────────────────────────────────────
 
+        // Fields that describe THIS dataset's content/mode rather than a sticky user
+        // preference — never persisted across sessions. A prior bug: the auto/manual
+        // perspective mode and the manual perspective text survived in localStorage
+        // and got silently restored (and, via a since-fixed backend bug, even used)
+        // for a completely unrelated later dataset. Preference-like fields (persona,
+        // thresholds, save interval, output format, etc.) still persist as before.
+        const FORM_STATE_EXCLUDED_IDS = new Set([
+            'auto_perspectives', 'manual_perspectives', 'full_auto',
+        ]);
+
         function saveFormState(toolId) {
             const container = document.getElementById('config-content');
             if (!container || !toolId) return;
@@ -1182,7 +1248,7 @@ let currentTool = null;
                 'input:not([type="file"]):not([type="hidden"]), textarea, select'
             ).forEach(el => {
                 const key = el.id || el.name;
-                if (!key) return;
+                if (!key || FORM_STATE_EXCLUDED_IDS.has(key)) return;
                 if (el.type === 'radio') {
                     if (el.checked) state['__radio__' + el.name] = el.value;
                 } else if (el.type === 'checkbox') {
@@ -1232,7 +1298,7 @@ let currentTool = null;
                 'input:not([type="file"]):not([type="hidden"]):not([type="radio"]), textarea, select'
             ).forEach(el => {
                 const key = el.id || el.name;
-                if (!key || state[key] === undefined) return;
+                if (!key || state[key] === undefined || FORM_STATE_EXCLUDED_IDS.has(key)) return;
                 if (el.type === 'checkbox') {
                     el.checked = Boolean(state[key]);
                 } else {
@@ -1279,6 +1345,7 @@ let currentTool = null;
                 const cb = container.querySelector('#use_persona');
                 if (cb) window.togglePersonaDropdown(cb.checked);
             }
+            if (typeof window.toggleEvalSplitRatio === 'function') window.toggleEvalSplitRatio();
         }
 
         function addFormFooter(toolId) {
@@ -1710,6 +1777,8 @@ let currentTool = null;
                     formData.append('save_interval', config.save_interval);
                     formData.append('export_alpaca', config.export_alpaca);
                     formData.append('dataset_name', config.dataset_name);
+                    formData.append('eval_split_enabled', !!config.eval_split_enabled);
+                    formData.append('eval_split_ratio', config.eval_split_ratio || 0.05);
                     formData.append('llm_settings', JSON.stringify(config.llm_settings));
 
                     response = await fetch(`/api/jobs/datapersona`, {
@@ -1734,6 +1803,8 @@ let currentTool = null;
                     formData.append('use_persona', config.use_persona || false);
                     formData.append('persona_name', config.persona_name || '');
                     formData.append('manual_perspectives', config.manual_perspectives ? JSON.stringify(config.manual_perspectives) : '');
+                    formData.append('eval_split_enabled', !!config.eval_split_enabled);
+                    formData.append('eval_split_ratio', config.eval_split_ratio || 0.05);
                     formData.append('llm_settings', JSON.stringify(config.llm_settings));
 
                     response = await fetch(`/api/jobs/dataqa`, {
@@ -1754,6 +1825,8 @@ let currentTool = null;
                     formData.append('round_weights', JSON.stringify(config.round_weights));
                     formData.append('use_persona', config.use_persona);
                     formData.append('persona_name', config.persona_name || '');
+                    formData.append('eval_split_enabled', !!config.eval_split_enabled);
+                    formData.append('eval_split_ratio', config.eval_split_ratio || 0.05);
                     formData.append('llm_settings', JSON.stringify(config.llm_settings));
 
                     response = await fetch(`/api/jobs/dataconvo`, {
@@ -1771,6 +1844,8 @@ let currentTool = null;
                     formData.append('file', file);
                     formData.append('dataset_name', config.dataset_name);
                     formData.append('target_format', config.target_format);
+                    formData.append('eval_split_enabled', !!config.eval_split_enabled);
+                    formData.append('eval_split_ratio', config.eval_split_ratio || 0.05);
                     formData.append('llm_settings', JSON.stringify(config.llm_settings));
 
                     response = await fetch(`/api/jobs/reformat`, {
@@ -1786,6 +1861,8 @@ let currentTool = null;
                     formData.append('allow_negative', !!config.allow_negative);
                     formData.append('use_persona', !!config.use_persona);
                     formData.append('persona_name', config.persona_name || '');
+                    formData.append('eval_split_enabled', !!config.eval_split_enabled);
+                    formData.append('eval_split_ratio', config.eval_split_ratio || 0.05);
                     formData.append('llm_settings', JSON.stringify(config.llm_settings));
 
                     if (srcType === 'local') {
@@ -1817,6 +1894,8 @@ let currentTool = null;
                     formData.append('max_instruction_length', config.max_instruction_length);
                     formData.append('min_output_length', config.min_output_length);
                     formData.append('max_output_length', config.max_output_length);
+                    formData.append('eval_split_enabled', !!config.eval_split_enabled);
+                    formData.append('eval_split_ratio', config.eval_split_ratio || 0.05);
                     formData.append('llm_settings', JSON.stringify(config.llm_settings));
 
                     response = await fetch(`/api/jobs/datamix`, {
@@ -1840,6 +1919,8 @@ let currentTool = null;
                     formData.append('think_mode', config.think_mode || 'insert_reasoning');
                     formData.append('use_persona', config.use_persona);
                     formData.append('persona_name', config.persona_name || '');
+                    formData.append('eval_split_enabled', !!config.eval_split_enabled);
+                    formData.append('eval_split_ratio', config.eval_split_ratio || 0.05);
                     formData.append('llm_settings', JSON.stringify(config.llm_settings));
 
                     response = await fetch(`/api/jobs/datathink`, {
@@ -2164,7 +2245,21 @@ let currentTool = null;
         }
     }
 
+    // Shared restore for the eval-split fields present on every tool's form.
+    function populateEvalSplitFields(config) {
+        const checkbox = document.getElementById('eval_split_enabled');
+        if (checkbox) {
+            checkbox.checked = config.eval_split_enabled || false;
+            if (window.toggleEvalSplitRatio) window.toggleEvalSplitRatio();
+        }
+        const ratioInput = document.getElementById('eval_split_ratio');
+        if (ratioInput && config.eval_split_ratio !== undefined) {
+            ratioInput.value = config.eval_split_ratio;
+        }
+    }
+
     function populateDataPersonaForm(config) {
+        populateEvalSplitFields(config);
         const personaSelect = document.querySelector('select[name="persona"]');
         if (personaSelect && config.persona) {
             personaSelect.value = config.persona;
@@ -2186,6 +2281,7 @@ let currentTool = null;
     }
 
     function populateDataBirdForm(config) {
+        populateEvalSplitFields(config);
         const topicsTextarea = document.querySelector('textarea[name="topics"]');
         if (topicsTextarea && config.topics) {
             topicsTextarea.value = config.topics.join('\n');
@@ -2220,6 +2316,7 @@ let currentTool = null;
     }
 
     function populateDataWriterForm(config) {
+        populateEvalSplitFields(config);
         const docCountInput = document.querySelector('input[name="document_count"]');
         if (docCountInput && config.document_count) {
             docCountInput.value = config.document_count;
@@ -2232,6 +2329,7 @@ let currentTool = null;
     }
 
     function populateDataQAForm(config) {
+        populateEvalSplitFields(config);
         const sourcesTextarea = document.querySelector('textarea[name="sources"]');
         if (sourcesTextarea && config.sources) {
             // Filter out file paths (they start with 'import/')
@@ -2270,6 +2368,7 @@ let currentTool = null;
     }
 
     function populateDataThinkForm(config) {
+        populateEvalSplitFields(config);
         const saveIntervalInput = document.getElementById('save_interval');
         if (saveIntervalInput && config.save_interval) {
             saveIntervalInput.value = config.save_interval;
@@ -2299,6 +2398,7 @@ let currentTool = null;
     }
 
     function populateDataConvoForm(config) {
+        populateEvalSplitFields(config);
         const saveIntervalInput = document.querySelector('input[name="save_interval"]');
         if (saveIntervalInput && config.save_interval) {
             saveIntervalInput.value = config.save_interval;
@@ -2327,6 +2427,7 @@ let currentTool = null;
     }
 
     function populateReformatForm(config) {
+        populateEvalSplitFields(config);
         const formatSelect = document.querySelector('select[name="target_format"]');
         if (formatSelect && config.target_format) {
             formatSelect.value = config.target_format;
@@ -2334,6 +2435,7 @@ let currentTool = null;
     }
 
     function populateDataMixForm(config) {
+        populateEvalSplitFields(config);
         const totalSamplesInput = document.querySelector('input[name="total_samples"]');
         if (totalSamplesInput && config.total_samples) {
             totalSamplesInput.value = config.total_samples;
@@ -2524,18 +2626,64 @@ let currentTool = null;
                 tempField.value = prefs.default_temperature ?? 0.7;
                 document.getElementById('pref_temp_display').textContent = parseFloat(tempField.value).toFixed(2);
                 document.getElementById('pref_save_interval').value     = prefs.default_save_interval ?? 250;
+                document.getElementById('pref_llm_concurrency').value   = prefs.llm_concurrency ?? 8;
+                document.getElementById('pref_decontamination_enabled').checked = !!prefs.decontamination_enabled;
+                document.getElementById('pref_job_retention_enabled').checked   = !!prefs.job_retention_enabled;
+                document.getElementById('pref_job_retention_count').value      = prefs.job_retention_count ?? 20;
+                if (window.toggleJobRetentionCount) window.toggleJobRetentionCount();
             } catch (e) {
                 console.warn('Could not load global prefs:', e);
             }
         }
 
+        // Show/hide the "Jobs to Keep" field alongside its checkbox.
+        window.toggleJobRetentionCount = () => {
+            const checkbox = document.getElementById('pref_job_retention_enabled');
+            const group = document.getElementById('pref_job_retention_count_group');
+            if (!checkbox || !group) return;
+            group.style.display = checkbox.checked ? 'block' : 'none';
+        };
+
         async function saveGlobalPrefs() {
+            const jobRetentionEnabled = document.getElementById('pref_job_retention_enabled').checked;
+            const jobRetentionCount   = Math.max(1, parseInt(document.getElementById('pref_job_retention_count').value, 10) || 20);
+
+            // Enabling retention (or lowering the count) can delete job folders
+            // immediately server-side — warn with the actual number first so the
+            // user can go pull files before they're gone, and let them back out.
+            if (jobRetentionEnabled) {
+                try {
+                    const previewResp = await fetch(`/api/settings/job_retention_preview?count=${jobRetentionCount}`);
+                    if (previewResp.ok) {
+                        const preview = await previewResp.json();
+                        if (preview.would_delete > 0) {
+                            const proceed = confirm(
+                                `Keeping only the ${jobRetentionCount} most recent job(s) will permanently delete ` +
+                                `${preview.would_delete} older job folder(s) right now (out of ${preview.total_jobs} total). ` +
+                                `This cannot be undone.\n\nGrab any files you still need from the Jobs list first.\n\n` +
+                                `Continue and delete them now?`
+                            );
+                            if (!proceed) return;
+                        }
+                    }
+                } catch (e) {
+                    console.warn('Could not preview job retention impact:', e);
+                    // Fall through and let the save proceed — the backend still
+                    // enforces safely (never deletes a running job) even if this
+                    // preview call failed for some reason.
+                }
+            }
+
             const payload = {
                 preferred_output_format:  document.getElementById('pref_output_format').value,
                 default_persona:          document.getElementById('pref_default_persona').value,
                 include_reasoning_output: document.getElementById('pref_include_reasoning').checked,
                 default_temperature:      parseFloat(document.getElementById('pref_default_temperature').value),
-                default_save_interval:    parseInt(document.getElementById('pref_save_interval').value, 10)
+                default_save_interval:    parseInt(document.getElementById('pref_save_interval').value, 10),
+                llm_concurrency:          Math.max(1, Math.min(32, parseInt(document.getElementById('pref_llm_concurrency').value, 10) || 8)),
+                decontamination_enabled:  document.getElementById('pref_decontamination_enabled').checked,
+                job_retention_enabled:    jobRetentionEnabled,
+                job_retention_count:      jobRetentionCount
             };
             try {
                 const resp = await fetch('/api/settings/global/prefs', {
@@ -2544,7 +2692,13 @@ let currentTool = null;
                     body:    JSON.stringify(payload)
                 });
                 if (!resp.ok) throw new Error('Save failed');
-                alert('Preferences saved!');
+                const result = await resp.json();
+                if (result.jobs_deleted) {
+                    alert(`Preferences saved! ${result.jobs_deleted} older job(s) were deleted to enforce the retention limit.`);
+                } else {
+                    alert('Preferences saved!');
+                }
+                if (typeof loadJobs === 'function') loadJobs(); // refresh the visible job list if any were deleted
             } catch (e) {
                 alert(`Error saving preferences: ${e.message}`);
             }

@@ -11,7 +11,11 @@ This is a collection of data synthesis tools for generating training data for fi
 *   **Token Usage Tracking**: Completed jobs display total prompt and completion token counts in the UI and persist them in `metadata.json`.
 *   **Schema Provenance**: Every output entry includes `_tool` and `_version` fields for traceability when mixing datasets.
 *   **Automatic Retry**: Transient LLM errors (rate limits, timeouts, 5xx) are retried up to 3 times with jittered exponential backoff.
+*   **Concurrent Generation**: Generation tools issue multiple LLM calls in flight at once (`LLM_CONCURRENCY`, default 8) instead of one request at a time — a large speedup against continuous-batching local servers (vLLM, SGLang) and rate-limited hosted APIs alike.
+*   **Structured Quality Scoring**: Quality/confidence scores are requested as schema-constrained JSON rather than parsed out of free-form text, with automatic fallback for providers that don't support it.
 *   **Checkpoint Resume**: Long-running jobs save intermediate checkpoints. If interrupted, they resume from where they left off instead of starting over.
+*   **Deduplication**: Generated datasets are deduplicated (exact match everywhere; near-duplicate TF-IDF checking in DataDoubler) before the final file is written.
+*   **Validation Split**: Optionally hold out a percentage of the finished dataset (default 5%) as a separate `_eval` file, kept out of the training file and reported in the dataset card.
 *   **Hugging Face Dataset Cards**: Each completed job generates a `README.md` with YAML front-matter, field descriptions, and an LLM-written summary — ready to upload alongside the dataset on Hugging Face.
 *   **Modular Toolset**: A suite of distinct tools for different synthetic data needs.
 *   **Flexible LLM Configuration**: Supports various LLM providers, including OpenAI, Gemini, OpenRouter, and local models (e.g., via LM Studio, Ollama).

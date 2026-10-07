@@ -5,12 +5,15 @@ DataConvo - Expands existing single-turn conversations into multi-turn dialogues
 import json
 import random
 import os
-from datacore.llm.client import LLMClient
+from datacore.llm.client import LLMClient, run_concurrent
 from datacore.config.settings import config
 from datacore.config.loader import load_tool_config
 from datacore.progress import ProgressReporter
 from datacore.io.json_ops import save_json
 from datacore.io.formats import extract_first_turn
+from datacore.io.split import split_eval, save_split
+from datacore.cleaning.dedup import exact_dedup
+from datacore.cleaning.decontamination import maybe_decontaminate
 from datacore.personas.loader import get_persona
 from datacore.personas.prompt_manager import inject_persona_into_prompt
 
@@ -22,6 +25,10 @@ DEFAULT_CONFIG = {
     "DATASET_NAME": "my-convo-dataset",
     "IMPORT_PATH": "import",
     "SAVE_INTERVAL": 100,
+    "LLM_CONCURRENCY": 8,
+    "EVAL_SPLIT_ENABLED": False,
+    "EVAL_SPLIT_RATIO": 0.05,
+    "DECONTAMINATION_ENABLED": False,
     "ROUND_WEIGHTS": {"rounds_1": 25, "rounds_2": 50, "rounds_3": 25},
     "USE_PERSONA": False,
     "PERSONA_NAME": "Enthusiastic Organizer",
@@ -106,17 +113,14 @@ def main():
     round_weights = cfg.get("ROUND_WEIGHTS", {"rounds_1": 25, "rounds_2": 50, "rounds_3": 25})
     num_rounds_choices = [1] * round_weights["rounds_1"] + [2] * round_weights["rounds_2"] + [3] * round_weights["rounds_3"]
 
-    for i, entry in enumerate(source_data):
-        reporter.update(i + 1)
-        if i < resume_from:
-            continue
-        print(f"  Processing entry {i + 1} of {len(source_data)}...")
-        
-        initial_user_message, initial_assistant_message = extract_first_turn(entry)
+    concurrency = int(cfg.get("LLM_CONCURRENCY", 8))
+    save_interval = cfg.get("SAVE_INTERVAL", 100)
 
+    def _expand_one(i_entry):
+        i, entry = i_entry
+        initial_user_message, initial_assistant_message = extract_first_turn(entry)
         if not initial_user_message or not initial_assistant_message:
-            print(f"    - Skipping entry {i+1}: could not extract a user/assistant message pair.")
-            continue
+            return None
 
         conversation_history = [
             {"role": "user", "content": initial_user_message},
@@ -124,9 +128,7 @@ def main():
         ]
 
         num_additional_rounds = random.choice(num_rounds_choices)
-
-        for round_num in range(num_additional_rounds):
-            # Generate user follow-up
+        for _ in range(num_additional_rounds):
             user_followup_prompt = (
                 "You are playing the role of a typical user. Your task is to generate ONLY the user's next reply. "
                 "It is critical that you do NOT respond as an assistant. Do not be helpful, analytical, or use a formal tone. Do not offer solutions or summarize the conversation. "
@@ -137,31 +139,64 @@ def main():
             user_followup = client.call(prompt=user_followup_prompt, system_prompt=USER_SYSTEM_PROMPT).strip()
             conversation_history.append({"role": "user", "content": user_followup})
 
-            # Generate assistant response
             assistant_response_prompt = f"You are the assistant. Based on the last user message and the full conversation history, generate your next helpful response.\n\n## Conversation History:\n{json.dumps(conversation_history, indent=2)}"
             assistant_response = client.call(prompt=assistant_response_prompt, system_prompt=assistant_system_prompt).strip()
             conversation_history.append({"role": "assistant", "content": assistant_response})
 
-        # Convert to ShareGPT format with "from" and "value" keys
         sharegpt_conversation = [
             {"from": "human" if turn["role"] == "user" else "gpt", "value": turn["content"]}
             for turn in conversation_history
         ]
-        expanded_conversations.append({
+        return {
             "conversations": sharegpt_conversation,
             "_tool": "dataconvo",
             "_version": "2.0",
-        })
+        }
 
-        # Save checkpoint
-        if (i + 1) % cfg.get("SAVE_INTERVAL", 100) == 0:
-            save_json({"last_source_index": i, "conversations": expanded_conversations}, checkpoint_path)
-            print(f"    - Checkpoint saved: {len(expanded_conversations)} conversations, up to source item {i + 1}.")
+    # Batched so checkpointing (last_source_index) stays meaningful under concurrency:
+    # a crash mid-batch re-does at most one batch on resume rather than losing the
+    # exact position — expansion is deterministic-enough (re-running just produces a
+    # different random conversation for those few entries), so that's an acceptable cost.
+    pending = [(i, entry) for i, entry in enumerate(source_data) if i >= resume_from]
+    print(f"  Expanding {len(pending)} entries (concurrency={concurrency})...")
+
+    for batch_start in range(0, len(pending), concurrency):
+        batch = pending[batch_start:batch_start + concurrency]
+        results = run_concurrent(batch, _expand_one, max_workers=concurrency)
+
+        last_index_in_batch = batch[-1][0]
+        for (i, _entry), conversation in zip(batch, results):
+            reporter.update(i + 1)
+            if conversation is None:
+                print(f"    - Skipping entry {i + 1}: could not extract a user/assistant message pair.")
+                continue
+            expanded_conversations.append(conversation)
+            print(f"  Processed entry {i + 1} of {len(source_data)}.")
+
+        if save_interval > 0:
+            save_json({"last_source_index": last_index_in_batch, "conversations": expanded_conversations}, checkpoint_path)
+            print(f"    - Checkpoint saved: {len(expanded_conversations)} conversations, up to source item {last_index_in_batch + 1}.")
+
+    # Dataset-level dedup: two source entries can legitimately expand into very
+    # similar conversations if the model happens to pick the same follow-up angle.
+    expanded_conversations = exact_dedup(
+        expanded_conversations,
+        key_fn=lambda e: tuple((t["from"], t["value"].strip().lower()) for t in e["conversations"]),
+        required_fn=lambda e: [t["value"] for t in e["conversations"]],
+    )
+    expanded_conversations = maybe_decontaminate(
+        expanded_conversations,
+        text_fn=lambda e: " ".join(t["value"] for t in e["conversations"]),
+        enabled=cfg.get("DECONTAMINATION_ENABLED", False),
+    )
+
+    eval_ratio = cfg.get("EVAL_SPLIT_RATIO", 0.05) if cfg.get("EVAL_SPLIT_ENABLED") else 0
+    train_data, eval_data = split_eval(expanded_conversations, eval_ratio)
 
     # Save the final dataset
     output_path = os.path.join(os.getcwd(), f"{cfg['DATASET_NAME']}.json")
-    save_json(expanded_conversations, output_path)
-    
+    output_path, eval_path = save_split(train_data, eval_data, output_path)
+
     # Clean up checkpoint file
     checkpoint_path = os.path.join(os.getcwd(), f"{cfg['DATASET_NAME']}-checkpoint.json")
     if os.path.exists(checkpoint_path):
@@ -171,6 +206,8 @@ def main():
     print(f"TOKENS {usage['prompt_tokens']}/{usage['completion_tokens']}", flush=True)
     print(f"\n[dataconvo] Conversation generation complete.")
     print(f"[dataconvo] Dataset saved to {output_path}")
+    if eval_path:
+        print(f"[dataconvo] Eval split saved to {eval_path} ({len(eval_data)} entries, {len(train_data)} train)")
     print(f"[dataconvo] Token usage: {usage['total_tokens']:,} total ({usage['prompt_tokens']:,} prompt / {usage['completion_tokens']:,} completion)")
 
 if __name__ == '__main__':

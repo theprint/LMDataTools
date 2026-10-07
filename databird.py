@@ -15,13 +15,16 @@ import sys
 import random
 import json
 import ast
-from datacore.llm.client import LLMClient
+from datacore.llm.client import LLMClient, run_concurrent
 from datacore.config.settings import config, get_tool_output_path
 from datacore.io.json_ops import save_json, load_json
 from datacore.personas.generator import PersonaGenerator
 from datacore.personas.loader import get_persona
 from datacore.personas.prompt_manager import inject_persona_into_prompt
 from datacore.io.formats import apply_output_format
+from datacore.io.split import split_eval, save_split
+from datacore.cleaning.dedup import exact_dedup
+from datacore.cleaning.decontamination import maybe_decontaminate
 from datacore.progress import ProgressReporter
 
 # ============================================================================
@@ -46,6 +49,10 @@ DEFAULT_CONFIG = {
     "STEP_CALL": False,
     "CLEAN_SCORE": 0.76,
     "SAVE_INTERVAL": 250,
+    "LLM_CONCURRENCY": 8,
+    "EVAL_SPLIT_ENABLED": False,
+    "EVAL_SPLIT_RATIO": 0.05,
+    "DECONTAMINATION_ENABLED": False,
     "FULL_AUTO": True,
     "DATASET_SIZE": "small",
     "MANUAL_PERSPECTIVES": [
@@ -108,6 +115,10 @@ ANSWER_STYLE = DEFAULT_CONFIG["ANSWER_STYLE"]
 STEP_CALL = DEFAULT_CONFIG["STEP_CALL"]
 CLEAN_SCORE = DEFAULT_CONFIG["CLEAN_SCORE"]
 SAVE_INTERVAL = DEFAULT_CONFIG["SAVE_INTERVAL"]
+LLM_CONCURRENCY = int(DEFAULT_CONFIG.get("LLM_CONCURRENCY", 8))
+EVAL_SPLIT_ENABLED = bool(DEFAULT_CONFIG.get("EVAL_SPLIT_ENABLED", False))
+EVAL_SPLIT_RATIO = float(DEFAULT_CONFIG.get("EVAL_SPLIT_RATIO", 0.05))
+DECONTAMINATION_ENABLED = bool(DEFAULT_CONFIG.get("DECONTAMINATION_ENABLED", False))
 FULL_AUTO = DEFAULT_CONFIG["FULL_AUTO"]
 DATASET_SIZE = DEFAULT_CONFIG["DATASET_SIZE"]
 MANUAL_PERSPECTIVES = DEFAULT_CONFIG["MANUAL_PERSPECTIVES"]
@@ -232,65 +243,95 @@ def generate_perspectives(client, topics):
     return perspectives
 
 
-def generate_questions(client, topics, perspectives, checkpoint_path=None, checkpoint_interval=250):
-    """Generate questions from topics and perspectives."""
-    questions = []
+def generate_questions(client, topics, perspectives, checkpoint_path=None, checkpoint_interval=250,
+                        concurrency=8):
+    """Generate questions from topics and perspectives.
 
+    The (asker, topic, descriptor) combinations are independent LLM calls, so
+    they're flattened into one work list and run through a bounded thread
+    pool via run_concurrent(). Checkpointing/printing/progress happen in
+    on_result, which run_concurrent guarantees is called from the main
+    thread (one at a time) as each call completes — no lock needed even
+    though results arrive out of order.
+    """
     # Questions per (topic × perspective) scale with dataset size
     size_to_count = {"small": 10, "medium": 25, "large": 50}
     target_per_topic = size_to_count.get(DATASET_SIZE, 10)
     per_topic = min(target_per_topic, len(DESCRIPTORS))
-    total_expected = len(perspectives) * len(topics) * per_topic if perspectives and topics else 0
-    reporter = ProgressReporter(total=max(1, total_expected), phase="Generating questions")
 
+    work_items = []
     for asker in perspectives:
-        print(f"\nGenerating questions from perspective: {asker}")
-
         for topic in topics:
             chosen = random.sample(DESCRIPTORS, per_topic)
-            print(f"  {per_topic} questions about {topic}:")
-
             for descriptor in chosen:
-                pre_prompt = (
-                    f"Your task is to create a straightforward question that a user might ask a large language model. "
-                    f"Begin your question with one of: where, why, when, who, what, how or please - and with that in mind: "
-                    f"I want you to think of the *{descriptor}* question about {topic}, that only "
-                    f"{asker} would ask? Do not answer the question. Do not put your response in quotation marks. "
-                    f"\nDo NOT confirm, repeat or comment on the given task in any way - doing so will invalidate your response. "
-                    "Let me also repeat this: DO NOT ANSWER THE QUESTION THAT YOU COME UP WITH! "
-                    f"You MUST respond in plain, conversational English with the correctly formatted query and no other text!"
-                )
+                work_items.append((asker, topic, descriptor))
 
-                question = client.call(
-                    prompt=pre_prompt,
-                    temperature=0.9,
-                    max_tokens=4096,
-                    extra_body=_no_think,
-                )
+    print(f"\nGenerating {len(work_items)} questions across {len(perspectives)} perspective(s) "
+          f"and {len(topics)} topic(s) (concurrency={concurrency})...")
+    reporter = ProgressReporter(total=max(1, len(work_items)), phase="Generating questions")
 
-                if question:
-                    question = strip_quotation_marks(question)
-                    item = {
-                        "asker": asker,
-                        "topic": topic,
-                        "question": question
-                    }
-                    questions.append(item)
-                    reporter.update(len(questions))
-                    print(f"    {len(questions)}: {question}")
+    questions = []
 
-                    if checkpoint_path and checkpoint_interval > 0 and len(questions) % checkpoint_interval == 0:
-                        save_json(questions, checkpoint_path)
-                        print(f"  [checkpoint] Saved {len(questions)} questions.")
+    def _worker(item):
+        asker, topic, descriptor = item
+        pre_prompt = (
+            f"Your task is to create a straightforward question that a user might ask a large language model. "
+            f"Begin your question with one of: where, why, when, who, what, how or please - and with that in mind: "
+            f"I want you to think of the *{descriptor}* question about {topic}, that only "
+            f"{asker} would ask? Do not answer the question. Do not put your response in quotation marks. "
+            f"\nDo NOT confirm, repeat or comment on the given task in any way - doing so will invalidate your response. "
+            "Let me also repeat this: DO NOT ANSWER THE QUESTION THAT YOU COME UP WITH! "
+            f"You MUST respond in plain, conversational English with the correctly formatted query and no other text!"
+        )
+        question = client.call(
+            prompt=pre_prompt,
+            temperature=0.9,
+            max_tokens=4096,
+            extra_body=_no_think,
+        )
+        return strip_quotation_marks(question) if question else None
+
+    def _on_result(index, item, question):
+        asker, topic, descriptor = item
+        if not question:
+            return
+        questions.append({"asker": asker, "topic": topic, "question": question})
+        reporter.update(len(questions))
+        print(f"    {len(questions)} [{asker} / {topic}]: {question}")
+
+        if checkpoint_path and checkpoint_interval > 0 and len(questions) % checkpoint_interval == 0:
+            save_json(questions, checkpoint_path)
+            print(f"  [checkpoint] Saved {len(questions)} questions.")
+
+    run_concurrent(work_items, _worker, max_workers=concurrency, on_result=_on_result)
 
     reporter.done()
     return questions
 
 
+_EVAL_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "score": {
+            "type": "number",
+            "description": "Quality score from 0.00 (unusable) to 1.00 (excellent), inclusive.",
+        }
+    },
+    "required": ["score"],
+    "additionalProperties": False,
+}
+
+
 def evaluate_question(client, question, asker, topic):
-    """Evaluate a question's quality."""
+    """Evaluate a question's quality, returning a 0.0-1.0 score (-1.0 on total failure).
+
+    Uses call_structured() to request {"score": float} directly instead of
+    asking for a bare number in prose and regex-parsing it back out — more
+    reliable, and call_structured already falls back to best-effort parsing
+    on providers that don't support response_format.
+    """
     eval_prompt = (
-        "You must evaluate the following question assign a score from 0.00 to 1.00. "
+        "You must evaluate the following question and assign a score from 0.00 to 1.00. "
         "This score should be based on how well-suited you think this question is for inclusion "
         "in a high quality data set. This is crucial for setting the quality bar of the final data sets. "
         f"For context, the question here is about {topic}, and it is asked by {asker}. "
@@ -303,67 +344,56 @@ def evaluate_question(client, question, asker, topic):
         "incorrect assumptions. Refusal to ask or generate a question is a complete failure. "
         "Good questions can be complex or simple, but a good question is never convoluted or verbose. "
         "Take all of these factors into account when evaluating the question here. "
-        "You MUST respond with 1 single score as a 4-decimal floating point number and no other text. "
-        "\nExample 1 represents a very low score: 0.1103 "
-        "\nExample 2 represents a low score: 0.3782 "
-        "\nExample 3 represents a medium score: 0.5952 "
-        "\nExample 4 represents a high score: 0.7867 "
-        "\nExample 5 represents a very high score: 0.9738"
         f"\n\nQuestion: {question}"
-        "\n\nRespond with your score now: "
     )
-    
+
     tries = 0
     while tries < 3:
         try:
-            raw_score = client.call(
+            result = client.call_structured(
                 prompt=eval_prompt,
+                schema=_EVAL_SCHEMA,
+                schema_name="question_evaluation",
                 temperature=0.5,
                 max_tokens=4096,
                 extra_body={"enable_thinking": False},  # scoring never benefits from thinking
             )
+            score = float(result["score"])
+            return max(0.0, min(1.0, score))
         except Exception as e:
             tries += 1
-            print(f"  - API error on attempt {tries}/3: {type(e).__name__}: {str(e)[:120]}", flush=True)
-            continue
-
-        # Strip thinking blocks from reasoning models (e.g. <think>...</think>)
-        clean_score = re.sub(r'<think>.*?</think>', '', raw_score, flags=re.DOTALL).strip()
-
-        score = re.search(r'\b([01]\.\d+)\b', clean_score)
-        if score:
-            return float(score.group(1))
-
-        tries += 1
-        print(f"  - Error on attempt {tries}/3: '{clean_score[:80]}' is not a valid float (0.x - 1.0)", flush=True)
+            print(f"  - Evaluation attempt {tries}/3 failed: {type(e).__name__}: {str(e)[:120]}", flush=True)
 
     print(f"  - Giving up. No score generated, assigning -1", flush=True)
     return -1.0
 
 
-def clean_questions(client, questions, min_score):
-    """Evaluate and filter questions."""
+def clean_questions(client, questions, min_score, concurrency=8):
+    """Evaluate and filter questions, scoring them concurrently."""
     if not questions:
         print("\nNo questions to evaluate.")
         return []
 
-    print(f"\nEvaluating {len(questions)} questions...")
+    print(f"\nEvaluating {len(questions)} questions (concurrency={concurrency})...")
 
     approved = []
-    for i, item in enumerate(questions):
-        score = evaluate_question(
-            client,
-            item["question"],
-            item["asker"],
-            item["topic"]
-        )
+    scored_count = 0
+    reporter = ProgressReporter(total=len(questions), phase="Evaluating questions")
 
+    def _worker(item):
+        return evaluate_question(client, item["question"], item["asker"], item["topic"])
+
+    def _on_result(index, item, score):
+        nonlocal scored_count
+        scored_count += 1
         item["evaluation"] = score
         result = "PASS" if score > min_score else "FAIL"
-        print(f"Question {i+1}/{len(questions)} score {score:.2f} : {result}", flush=True)
-
+        print(f"Question {scored_count}/{len(questions)} score {score:.2f} : {result}", flush=True)
+        reporter.update(scored_count)
         if score > min_score:
             approved.append(item)
+
+    run_concurrent(questions, _worker, max_workers=concurrency, on_result=_on_result)
 
     keep_percent = round((len(approved) / len(questions)) * 100, 2)
     print(f"\nAfter evaluation, {len(approved)} of {len(questions)} questions ({keep_percent}%) remain.")
@@ -372,11 +402,14 @@ def clean_questions(client, questions, min_score):
 
 
 def generate_answers(client, questions, answer_style, step_call, use_persona, persona_name,
-                     include_reasoning=False, checkpoint_path=None, checkpoint_interval=250):
-    """Generate answers for questions."""
+                     include_reasoning=False, checkpoint_path=None, checkpoint_interval=250,
+                     concurrency=8):
+    """Generate answers for questions, concurrently."""
     already_done = sum(1 for q in questions if q.get("answer"))
+    pending = [q for q in questions if not q.get("answer")]
     print(f"\nGenerating answers for {len(questions)} questions "
-          f"({already_done} already answered from checkpoint)...")
+          f"({already_done} already answered from checkpoint, {len(pending)} pending, "
+          f"concurrency={concurrency})...")
 
     if step_call:
         step_phrases = [
@@ -408,14 +441,9 @@ def generate_answers(client, questions, answer_style, step_call, use_persona, pe
 
     reporter = ProgressReporter(total=len(questions), phase="Generating answers")
     answered_count = already_done
+    reporter.update(answered_count)
 
-    for i, item in enumerate(questions):
-        if item.get("answer"):
-            reporter.update(i + 1)
-            continue
-
-        print(f"  Question {i+1}/{len(questions)}: {item['question'][:60]}...")
-
+    def _worker(item):
         prompt = item['question']
         if step_call:
             prompt += f" {random.choice(step_phrases)}."
@@ -431,15 +459,20 @@ def generate_answers(client, questions, answer_style, step_call, use_persona, pe
         has_reasoning = bool(re.search(r'<think>.*?</think>', answer, flags=re.DOTALL))
         if not include_reasoning or not has_reasoning:
             answer = re.sub(r'<think>.*?</think>', '', answer, flags=re.DOTALL).strip()
+        return answer
 
+    def _on_result(index, item, answer):
+        nonlocal answered_count
         item["answer"] = answer
         answered_count += 1
-        reporter.update(i + 1)
-        print(f"    Answer: {answer[:60]}...")
+        reporter.update(answered_count)
+        print(f"  [{answered_count}/{len(questions)}] {item['question'][:60]}... -> {answer[:60]}...")
 
         if checkpoint_path and checkpoint_interval > 0 and answered_count % checkpoint_interval == 0:
             save_json(questions, checkpoint_path)
             print(f"  [checkpoint] Saved {answered_count} answers.")
+
+    run_concurrent(pending, _worker, max_workers=concurrency, on_result=_on_result)
 
     reporter.done()
     return questions
@@ -521,7 +554,8 @@ if __name__ == "__main__":
 
         questions = generate_questions(client, TOPICS, perspectives,
                                       checkpoint_path=questions_file,
-                                      checkpoint_interval=SAVE_INTERVAL)
+                                      checkpoint_interval=SAVE_INTERVAL,
+                                      concurrency=LLM_CONCURRENCY)
 
         if not questions:
             print("\n[ERROR] Step 2 produced no questions. Check your LLM connection and config.")
@@ -536,7 +570,7 @@ if __name__ == "__main__":
         print("STEP 3: Evaluate and Filter Questions")
         print("=" * 60)
 
-        cleaned_questions = clean_questions(client, questions, CLEAN_SCORE)
+        cleaned_questions = clean_questions(client, questions, CLEAN_SCORE, concurrency=LLM_CONCURRENCY)
 
         save_json(cleaned_questions, cleaned_file)
         print(f"\nSaved cleaned questions: {cleaned_file}")
@@ -547,7 +581,8 @@ if __name__ == "__main__":
     print("=" * 60)
     
     answered_data = generate_answers(client, cleaned_questions, ANSWER_STYLE, STEP_CALL, USE_PERSONA, PERSONA_NAME, INCLUDE_REASONING,
-                                     checkpoint_path=answers_file, checkpoint_interval=SAVE_INTERVAL)
+                                     checkpoint_path=answers_file, checkpoint_interval=SAVE_INTERVAL,
+                                     concurrency=LLM_CONCURRENCY)
     
     # Step 5: Collate final dataset
     print("\n" + "=" * 60)
@@ -556,16 +591,35 @@ if __name__ == "__main__":
     
     final_dataset = collate_dataset(answered_data)
 
-    data_to_save, fmt = apply_output_format(
-        final_dataset, OUTPUT_FORMAT,
-        instruction_key="instruction", output_key="output", input_key="input",
+    # Dataset-level exact dedup (distinct from the per-response dedup that
+    # doesn't exist upstream here — questions/answers are unique per LLM
+    # call, but repeated topics/perspectives can still produce near-identical
+    # question/answer pairs across the whole run).
+    final_dataset = exact_dedup(
+        final_dataset, key_fn=lambda e: (e["instruction"].strip().lower(), e["output"].strip().lower()),
+        required_fn=lambda e: [e["output"]],
+    )
+    final_dataset = maybe_decontaminate(
+        final_dataset, text_fn=lambda e: f"{e['instruction']} {e['output']}", enabled=DECONTAMINATION_ENABLED
     )
 
-    # Save final dataset
-    size_k = round(len(data_to_save) / 1000, 2)
+    train_data, eval_data = split_eval(final_dataset, EVAL_SPLIT_RATIO if EVAL_SPLIT_ENABLED else 0)
+
+    train_out, fmt = apply_output_format(
+        train_data, OUTPUT_FORMAT,
+        instruction_key="instruction", output_key="output", input_key="input",
+    )
+    eval_out, _ = apply_output_format(
+        eval_data, OUTPUT_FORMAT,
+        instruction_key="instruction", output_key="output", input_key="input",
+    ) if eval_data else ([], fmt)
+
+    # Save final dataset (single file, or _train/_eval pair when split is enabled)
+    size_k = round(len(final_dataset) / 1000, 2)
     final_file = os.path.join(OUTPUT_PATH, f"{DATASET_NAME}-{size_k}k-{fmt}.json")
-    save_json(data_to_save, final_file)
-    
+    train_path, eval_path = save_split(train_out, eval_out, final_file)
+    final_file = train_path
+
     # Clean up temporary files
     for f in (questions_file, cleaned_file, answers_file):
         if os.path.exists(f):
@@ -579,5 +633,7 @@ if __name__ == "__main__":
     print("DataBird Complete!")
     print("=" * 60)
     print(f"Final dataset: {final_file}")
+    if eval_path:
+        print(f"Eval split   : {eval_path} ({len(eval_data)} entries, {len(train_data)} train)")
     print(f"Total entries: {len(final_dataset)}")
     print(f"Token usage  : {usage['total_tokens']:,} total ({usage['prompt_tokens']:,} prompt / {usage['completion_tokens']:,} completion)")

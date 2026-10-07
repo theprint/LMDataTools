@@ -14,6 +14,9 @@ from datasets import load_dataset
 from datacore.io.json_ops import save_json
 from datacore.io.formats import apply_output_format
 from datacore.io.loaders import load_local_dataset
+from datacore.io.split import split_eval, save_split
+from datacore.cleaning.dedup import exact_dedup
+from datacore.cleaning.decontamination import maybe_decontaminate
 from datacore.progress import ProgressReporter
 
 # ============================================================================
@@ -176,6 +179,9 @@ if os.path.exists("config.json"):
     MIN_OUTPUT_LENGTH     = job_config.get("min_output_length", 10)
     MAX_OUTPUT_LENGTH     = job_config.get("max_output_length", 4000)
     OUTPUT_FORMAT         = job_config.get("output_format", "alpaca")
+    EVAL_SPLIT_ENABLED    = job_config.get("eval_split_enabled", False)
+    EVAL_SPLIT_RATIO      = job_config.get("eval_split_ratio", 0.05)
+    DECONTAMINATION_ENABLED = job_config.get("decontamination_enabled", False)
 
     DATASET_SOURCES = [
         (ds["name"], ds["weight"], ds.get("subset"), ds.get("type", "huggingface"))
@@ -198,6 +204,9 @@ else:
     MIN_OUTPUT_LENGTH      = 10
     MAX_OUTPUT_LENGTH      = 4000
     OUTPUT_FORMAT          = "alpaca"
+    EVAL_SPLIT_ENABLED     = False
+    EVAL_SPLIT_RATIO       = 0.05
+    DECONTAMINATION_ENABLED = False
 
     DATASET_SOURCES = [
         ("theprint/databird-sensible",    0.09, None, "huggingface"),
@@ -443,17 +452,37 @@ if __name__ == "__main__":
         print("No data collected. Exiting.")
         exit(1)
 
+    # Mixing multiple sources is exactly the case where the same underlying
+    # example can show up twice (overlapping source datasets, or a source
+    # sampled with replacement across weight buckets).
+    all_data = exact_dedup(
+        all_data, key_fn=lambda e: (e["instruction"].strip().lower(), e["output"].strip().lower()),
+        required_fn=lambda e: [e["output"]],
+    )
+    all_data = maybe_decontaminate(
+        all_data, text_fn=lambda e: f"{e['instruction']} {e['output']}", enabled=DECONTAMINATION_ENABLED
+    )
+
+    train_data, eval_data = split_eval(all_data, EVAL_SPLIT_RATIO if EVAL_SPLIT_ENABLED else 0)
+
     timestamp = datetime.now().strftime("%d%m%y")
     size_k    = round(len(all_data) / 1000, 2)
 
-    data_to_save, fmt = apply_output_format(
-        all_data, OUTPUT_FORMAT,
+    train_out, fmt = apply_output_format(
+        train_data, OUTPUT_FORMAT,
         instruction_key="instruction", output_key="output", input_key="input",
     )
+    eval_out, _ = apply_output_format(
+        eval_data, OUTPUT_FORMAT,
+        instruction_key="instruction", output_key="output", input_key="input",
+    ) if eval_data else ([], fmt)
+
     filename = f"{DATASET_NAME}-{fmt.capitalize()}-{size_k}k-{timestamp}.json"
     filepath = os.path.join(OUTPUT_PATH, filename)
 
-    save_json(data_to_save, filepath)
+    filepath, eval_path = save_split(train_out, eval_out, filepath)
     print(f"Saved: {filepath}")
+    if eval_path:
+        print(f"Eval split: {eval_path} ({len(eval_data)} entries, {len(train_data)} train)")
     print("=" * 60)
     print("\nDataMix complete!")

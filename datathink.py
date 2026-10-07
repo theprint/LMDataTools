@@ -26,12 +26,15 @@ generate_new
 
 import os
 import json
-from datacore.llm.client import LLMClient
+from datacore.llm.client import LLMClient, run_concurrent
 from datacore.config.settings import config
 from datacore.config.loader import load_tool_config
 from datacore.progress import ProgressReporter
 from datacore.io.json_ops import save_json, load_json, ResumableProcessor
 from datacore.io.formats import detect_format
+from datacore.io.split import split_eval, save_split
+from datacore.cleaning.dedup import exact_dedup
+from datacore.cleaning.decontamination import maybe_decontaminate
 from datacore.personas.loader import get_persona
 
 # ============================================================================
@@ -45,6 +48,10 @@ DEFAULT_CONFIG = {
     "THINK_MODE": "insert_reasoning",   # insert_reasoning | regenerate | generate_new
     "REASONING_LEVEL": "medium",        # low | medium | high
     "SAVE_INTERVAL": 50,
+    "LLM_CONCURRENCY": 8,
+    "EVAL_SPLIT_ENABLED": False,
+    "EVAL_SPLIT_RATIO": 0.05,
+    "DECONTAMINATION_ENABLED": False,
     "USE_PERSONA": False,
     "PERSONA_NAME": "",
     "THINKING_TEMPERATURE": 0.5,
@@ -63,6 +70,10 @@ IMPORT_PATH          = DEFAULT_CONFIG["IMPORT_PATH"]
 THINK_MODE           = DEFAULT_CONFIG.get("THINK_MODE", "insert_reasoning")
 REASONING_LEVEL      = DEFAULT_CONFIG["REASONING_LEVEL"]
 SAVE_INTERVAL        = DEFAULT_CONFIG["SAVE_INTERVAL"]
+LLM_CONCURRENCY      = int(DEFAULT_CONFIG.get("LLM_CONCURRENCY", 8))
+EVAL_SPLIT_ENABLED   = bool(DEFAULT_CONFIG.get("EVAL_SPLIT_ENABLED", False))
+EVAL_SPLIT_RATIO     = float(DEFAULT_CONFIG.get("EVAL_SPLIT_RATIO", 0.05))
+DECONTAMINATION_ENABLED = bool(DEFAULT_CONFIG.get("DECONTAMINATION_ENABLED", False))
 USE_PERSONA          = DEFAULT_CONFIG.get("USE_PERSONA", False)
 PERSONA_NAME         = DEFAULT_CONFIG.get("PERSONA_NAME", "")
 THINKING_TEMPERATURE = DEFAULT_CONFIG.get("THINKING_TEMPERATURE", 0.5)
@@ -268,83 +279,82 @@ if __name__ == "__main__":
         if processor.start_index >= len(processor.data):
             print("All entries already processed!")
         else:
-            print(f"Processing from entry {processor.start_index + 1} of {len(processor.data)}...\n")
+            print(f"Processing from entry {processor.start_index + 1} of {len(processor.data)}"
+                  f" (concurrency={LLM_CONCURRENCY})...\n")
 
-        for i in range(processor.start_index, len(processor.data)):
+        pending_indices = [
+            i for i in range(processor.start_index, len(processor.data))
+            if entry_needs_processing(processor.data[i])
+        ]
+
+        def _process_entry(i):
             entry = processor.data[i]
-
-            if not entry_needs_processing(entry):
-                continue
-
-            reporter.update(i + 1)
-            print(f"Processing entry {i + 1} of {len(processor.data)}...", flush=True)
-
             query, original_response = extract_query_and_response(entry, format_type)
-
             if not query:
-                print("  Skipping: no query found.\n")
-                continue
+                return "no_query"
 
-            # ── INSERT REASONING ──────────────────────────────────────────────
             if THINK_MODE == "insert_reasoning":
                 if not original_response:
-                    print("  Skipping: no answer found (required for insert_reasoning mode).\n")
-                    continue
-
-                print("  Generating reasoning for existing answer...", flush=True)
+                    return "no_answer"
                 thinking = generate_reasoning_for_answer(
                     client, query, original_response, REASONING_LEVEL, THINKING_TEMPERATURE
                 )
-
                 entry["question"]        = query
                 entry["answer"]          = f"<think>\n{thinking}\n</think>\n\n{original_response}"
                 entry["thinking_only"]   = thinking
                 entry["original_answer"] = original_response
-                print(f"  Done — reasoning: {len(thinking)} chars | original answer preserved.")
 
-            # ── REGENERATE ────────────────────────────────────────────────────
             elif THINK_MODE == "regenerate":
-                print("  Generating reasoning...", flush=True)
-                thinking = generate_thinking_for_query(
-                    client, query, REASONING_LEVEL, THINKING_TEMPERATURE
-                )
-                print("  Generating new response...", flush=True)
+                thinking = generate_thinking_for_query(client, query, REASONING_LEVEL, THINKING_TEMPERATURE)
                 new_response = generate_response_with_thinking(
                     client, query, thinking, RESPONSE_TEMPERATURE, system_prompt
                 )
-
                 entry["question"]        = query
                 entry["answer"]          = f"<think>\n{thinking}\n</think>\n\n{new_response}"
                 entry["thinking_only"]   = thinking
                 entry["original_answer"] = original_response
-                print(f"  Done — reasoning: {len(thinking)} chars | response: {len(new_response)} chars.")
 
-            # ── GENERATE NEW ──────────────────────────────────────────────────
             else:  # generate_new
-                print("  Generating reasoning...", flush=True)
-                thinking = generate_thinking_for_query(
-                    client, query, REASONING_LEVEL, THINKING_TEMPERATURE
-                )
-                print("  Generating answer...", flush=True)
+                thinking = generate_thinking_for_query(client, query, REASONING_LEVEL, THINKING_TEMPERATURE)
                 new_response = generate_response_with_thinking(
                     client, query, thinking, RESPONSE_TEMPERATURE, system_prompt
                 )
-
                 entry["question"]      = query
                 entry["answer"]        = f"<think>\n{thinking}\n</think>\n\n{new_response}"
                 entry["thinking_only"] = thinking
-                print(f"  Done — reasoning: {len(thinking)} chars | answer: {len(new_response)} chars.")
 
-            # Clean up old format keys regardless of mode
             for key in ("instruction", "input", "output", "conversations"):
                 entry.pop(key, None)
-
-            # Provenance fields (added/updated on every processed entry)
             entry["_tool"] = "datathink"
             entry["_version"] = "2.0"
+            return "ok"
 
+        def _on_result(_idx, i, status):
+            reporter.update(i + 1)
+            if status == "no_query":
+                print(f"Entry {i + 1}: skipped — no query found.")
+            elif status == "no_answer":
+                print(f"Entry {i + 1}: skipped — no answer found (required for insert_reasoning mode).")
+            else:
+                print(f"Entry {i + 1} of {len(processor.data)}: done.")
             processor.checkpoint(i)
-            print()
+
+        run_concurrent(pending_indices, _process_entry, max_workers=LLM_CONCURRENCY, on_result=_on_result)
+
+    # ResumableProcessor.__exit__ already wrote processor.data to output_file above;
+    # dedup + eval split re-derive the final output from that same data and overwrite
+    # it (as a single file, or an _train/_eval pair when split is enabled).
+    final_data = exact_dedup(
+        processor.data, key_fn=lambda e: (e.get("question", "").strip().lower(), e.get("answer", "").strip().lower()),
+        required_fn=lambda e: [e.get("answer")],
+    )
+    final_data = maybe_decontaminate(
+        final_data, text_fn=lambda e: f"{e.get('question', '')} {e.get('answer', '')}",
+        enabled=DECONTAMINATION_ENABLED,
+    )
+    eval_ratio = EVAL_SPLIT_RATIO if EVAL_SPLIT_ENABLED else 0
+    train_data, eval_data = split_eval(final_data, eval_ratio)
+    output_file, eval_path = save_split(train_data, eval_data, output_file)
 
     usage = client.get_usage_stats()
     print(f"TOKENS {usage['prompt_tokens']}/{usage['completion_tokens']}", flush=True)
@@ -352,6 +362,8 @@ if __name__ == "__main__":
     print("\n" + "=" * 60)
     print("DataThink Complete!")
     print(f"Output:  {output_file}")
-    print(f"Entries: {len(processor.data)}")
+    if eval_path:
+        print(f"Eval:    {eval_path} ({len(eval_data)} entries, {len(train_data)} train)")
+    print(f"Entries: {len(final_data)}")
     print(f"Tokens:  {usage['total_tokens']:,} total ({usage['prompt_tokens']:,} prompt / {usage['completion_tokens']:,} completion)")
     print("=" * 60)

@@ -2,16 +2,28 @@
 
 import os
 import re
+import json
 import time
 import random
+import threading
+import concurrent.futures as _cf
 from openai import OpenAI, APITimeoutError, APIConnectionError
 import httpx
 from datacore.config.settings import config
-from typing import Optional, Dict, Any, Union
+from typing import Optional, Dict, Any, Union, Callable, List, TypeVar
 
 
 # Errors that are worth retrying (transient / recoverable)
 _RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+
+# Default number of in-flight LLM requests for run_concurrent() when a tool
+# doesn't specify its own LLM_CONCURRENCY config value. Kept conservative —
+# high enough to meaningfully use continuous-batching local servers (vLLM/
+# SGLang) without immediately exhausting a hosted API's rate limit.
+DEFAULT_LLM_CONCURRENCY = int(os.getenv("LLM_CONCURRENCY", "8"))
+
+T = TypeVar("T")
+R = TypeVar("R")
 
 
 class LLMAPIError(ValueError):
@@ -19,6 +31,45 @@ class LLMAPIError(ValueError):
     def __init__(self, message: str, status_code: Optional[int] = None):
         super().__init__(message)
         self.status_code = status_code
+
+def _extract_bare_value(raw: str, schema: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Best-effort recovery for a single-field schema when the model answered
+    in free text instead of JSON (e.g. "**Rating: 0.8**" or just "0.95").
+
+    Only applies when *schema* has exactly one property — with more than one
+    field there's no reliable way to guess which bare value maps to which
+    key, so this intentionally returns None rather than guessing wrong.
+    """
+    props = schema.get("properties", {})
+    if len(props) != 1:
+        return None
+    (key, spec), = props.items()
+    field_type = spec.get("type")
+
+    if field_type in ("number", "integer"):
+        match = re.search(r"[-+]?\d*\.\d+|[-+]?\d+", raw)
+        if not match:
+            return None
+        try:
+            value = float(match.group())
+            return {key: int(value) if field_type == "integer" else value}
+        except ValueError:
+            return None
+
+    if field_type == "boolean":
+        lowered = raw.strip().lower()
+        if "true" in lowered:
+            return {key: True}
+        if "false" in lowered:
+            return {key: False}
+        return None
+
+    if field_type == "string":
+        stripped = raw.strip()
+        return {key: stripped} if stripped else None
+
+    return None
+
 
 def _is_retryable(exc: Exception) -> bool:
     """Return True for transient errors that should trigger a retry."""
@@ -84,7 +135,11 @@ class LLMClient:
         self.max_retries = max_retries
         self.retry_base_delay = retry_base_delay
 
-        # Cumulative token counters (populated from non-streaming responses)
+        # Cumulative token counters (populated from non-streaming responses).
+        # Guarded by a lock since run_concurrent() calls this client from
+        # multiple worker threads — without it, concurrent += updates can
+        # race and silently under-count.
+        self._usage_lock = threading.Lock()
         self._total_prompt_tokens: int = 0
         self._total_completion_tokens: int = 0
         self._total_calls: int = 0
@@ -118,6 +173,7 @@ class LLMClient:
         return_dict: bool = False,
         stream: bool = False,
         extra_body: Optional[Dict[str, Any]] = None,
+        response_format: Optional[Dict[str, Any]] = None,
     ) -> Union[str, Dict[str, Any]]:
         """Make an LLM call with automatic retry on transient errors.
 
@@ -142,6 +198,11 @@ class LLMClient:
             If ``True``, stream the response (no token counts available).
         extra_body:
             Extra fields forwarded to the API (e.g. ``enable_thinking``).
+        response_format:
+            Optional OpenAI-style ``response_format`` dict (e.g.
+            ``{"type": "json_schema", "json_schema": {...}}``) requesting
+            schema-constrained output. Prefer ``call_structured()`` below
+            unless you need the raw string back yourself.
 
         Returns
         -------
@@ -168,6 +229,8 @@ class LLMClient:
             kwargs["top_p"] = top_p
         if extra_body is not None:
             kwargs["extra_body"] = extra_body
+        if response_format is not None:
+            kwargs["response_format"] = response_format
 
         attempt = 0
         last_exc: Optional[Exception] = None
@@ -207,6 +270,109 @@ class LLMClient:
         # Should be unreachable, but satisfies type-checkers
         raise last_exc  # type: ignore[misc]
 
+    def call_structured(
+        self,
+        prompt: str,
+        schema: Dict[str, Any],
+        schema_name: str = "response",
+        system_prompt: Optional[str] = None,
+        temperature: Optional[float] = None,
+        max_tokens: Optional[int] = None,
+        extra_body: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Call the LLM requesting JSON matching *schema* (a JSON Schema dict).
+
+        Not every OpenAI-compatible endpoint honors ``response_format=json_schema``
+        (some routers/free-tier models silently ignore it and answer in plain
+        prose instead of erroring), so this asks for the JSON shape **in the
+        prompt text itself** as well — that's what makes the parsing below
+        actually work when a provider drops the ``response_format`` hint on
+        the floor rather than rejecting it outright.
+
+        Parsing falls through three levels of tolerance before giving up:
+        1. Direct ``json.loads`` of the response.
+        2. Best-effort ``{...}`` extraction (handles a JSON blob wrapped in
+           markdown fences or trailing commentary).
+        3. For single-field schemas, a bare-value regex fallback (e.g. a
+           model that answers "**Rating: 0.8**" or "0.95" instead of JSON) —
+           this restores the robustness the old plain-regex-parsing code had
+           for exactly this failure mode, which pure JSON extraction lost.
+        A second, response_format-free call is only made if the first
+        response couldn't be salvaged by any of the above.
+
+        Raises
+        ------
+        LLMAPIError
+            If no usable value could be recovered from either attempt.
+        """
+        schema_instruction = (
+            "\n\nRespond with ONLY a single JSON object matching this schema — "
+            "no other text, no markdown code fences, no explanation:\n"
+            + json.dumps(schema)
+        )
+        full_prompt = prompt + schema_instruction
+
+        response_format = {
+            "type": "json_schema",
+            "json_schema": {"name": schema_name, "schema": schema, "strict": True},
+        }
+
+        def _extract(raw: str) -> Optional[Dict[str, Any]]:
+            if not raw:
+                return None
+            # json.loads succeeds on a bare "0.95" or "true" too — those are valid
+            # JSON *values*, just not the object the schema promises. Only accept
+            # a dict here; anything else falls through to the bare-value fallback.
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    return parsed
+            except json.JSONDecodeError:
+                pass
+            match = re.search(r"\{.*\}", raw, re.DOTALL)
+            if match:
+                try:
+                    parsed = json.loads(match.group(0))
+                    if isinstance(parsed, dict):
+                        return parsed
+                except json.JSONDecodeError:
+                    pass
+            return _extract_bare_value(raw, schema)
+
+        raw = None
+        try:
+            raw = self.call(
+                prompt=full_prompt,
+                system_prompt=system_prompt,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                extra_body=extra_body,
+                response_format=response_format,
+            )
+            result = _extract(raw)
+            if result is not None:
+                return result
+        except Exception as exc:
+            print(
+                f"  [LLM] Structured call failed ({type(exc).__name__}: {str(exc)[:100]}); "
+                f"falling back to unstructured call."
+            )
+
+        raw2 = self.call(
+            prompt=full_prompt,
+            system_prompt=system_prompt,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            extra_body=extra_body,
+        )
+        result = _extract(raw2)
+        if result is not None:
+            return result
+
+        raise LLMAPIError(
+            f"Could not extract valid JSON from response: {(raw or raw2 or '')[:200]!r}"
+        )
+
     def get_usage_stats(self) -> Dict[str, int]:
         """Return cumulative token usage since this client was created.
 
@@ -218,12 +384,13 @@ class LLMClient:
         dict with keys:
             ``prompt_tokens``, ``completion_tokens``, ``total_tokens``, ``calls``
         """
-        return {
-            "prompt_tokens": self._total_prompt_tokens,
-            "completion_tokens": self._total_completion_tokens,
-            "total_tokens": self._total_prompt_tokens + self._total_completion_tokens,
-            "calls": self._total_calls,
-        }
+        with self._usage_lock:
+            return {
+                "prompt_tokens": self._total_prompt_tokens,
+                "completion_tokens": self._total_completion_tokens,
+                "total_tokens": self._total_prompt_tokens + self._total_completion_tokens,
+                "calls": self._total_calls,
+            }
 
     def list_models(self):
         """List available models synchronously."""
@@ -267,11 +434,12 @@ class LLMClient:
         model_name = completion_obj.model
 
         # Update cumulative counters when usage info is available
-        self._total_calls += 1
         usage = getattr(completion_obj, "usage", None)
-        if usage is not None:
-            self._total_prompt_tokens += getattr(usage, "prompt_tokens", 0) or 0
-            self._total_completion_tokens += getattr(usage, "completion_tokens", 0) or 0
+        with self._usage_lock:
+            self._total_calls += 1
+            if usage is not None:
+                self._total_prompt_tokens += getattr(usage, "prompt_tokens", 0) or 0
+                self._total_completion_tokens += getattr(usage, "completion_tokens", 0) or 0
 
         prompt_tokens = getattr(usage, "prompt_tokens", 0) if usage else 0
         completion_tokens = getattr(usage, "completion_tokens", 0) if usage else 0
@@ -293,7 +461,8 @@ class LLMClient:
             print(".", end="", flush=True)
 
         model_name = model or self.default_model
-        self._total_calls += 1
+        with self._usage_lock:
+            self._total_calls += 1
         return {
             "response": full_response,
             "model": model_name,
@@ -309,6 +478,66 @@ class LLMClient:
 llm_model_from_env = os.getenv("LLM_MODEL_NAME") or os.getenv("LLM_MODEL")
 
 llm_client = LLMClient(default_model=llm_model_from_env)
+
+
+def run_concurrent(
+    items: List[T],
+    worker_fn: Callable[[T], R],
+    max_workers: Optional[int] = None,
+    on_result: Optional[Callable[[int, T, R], None]] = None,
+) -> List[R]:
+    """Run ``worker_fn(item)`` for each item using a bounded thread pool.
+
+    Threads (not asyncio) are the right primitive here: the ``openai`` SDK
+    client is synchronous/blocking under the hood, so a thread pool is what
+    actually gets concurrent requests in flight. This is the shared
+    replacement for every tool's ``for item in items: call_llm(...)`` loop.
+
+    Results are returned in the **original** order of *items*, regardless of
+    completion order, so callers can zip them back against their inputs.
+
+    ``on_result(index, item, result)``, if given, is invoked once per
+    completed item **from the calling thread** (inside the ``as_completed``
+    loop) — never from a worker thread. That makes it the safe place to do
+    shared-state mutation that would otherwise need a lock: checkpointing,
+    appending to a shared list, progress reporting, print statements tied to
+    a running counter, etc. ``worker_fn`` itself should stay to pure
+    request/response work and should catch its own recoverable errors (a
+    failure that escapes ``worker_fn`` propagates out of ``run_concurrent``
+    once its future is awaited, same as an uncaught exception would in a
+    sequential loop).
+
+    ``max_workers`` falls back to ``LLM_CONCURRENCY`` (default 8) and is
+    clamped to ``len(items)``. Pass ``max_workers=1`` to force strictly
+    sequential execution (e.g. for debugging or a provider that can't handle
+    concurrent requests).
+    """
+    if not items:
+        return []
+
+    workers = max_workers if max_workers is not None else DEFAULT_LLM_CONCURRENCY
+    workers = max(1, min(int(workers), len(items)))
+
+    results: List[Optional[R]] = [None] * len(items)
+
+    if workers == 1:
+        for i, item in enumerate(items):
+            result = worker_fn(item)
+            results[i] = result
+            if on_result:
+                on_result(i, item, result)
+        return results  # type: ignore[return-value]
+
+    with _cf.ThreadPoolExecutor(max_workers=workers) as executor:
+        future_to_index = {executor.submit(worker_fn, item): i for i, item in enumerate(items)}
+        for future in _cf.as_completed(future_to_index):
+            i = future_to_index[future]
+            result = future.result()
+            results[i] = result
+            if on_result:
+                on_result(i, items[i], result)
+
+    return results  # type: ignore[return-value]
 
 
 def call_llm(

@@ -6,11 +6,14 @@ DataWriter - Generate non-conversational text content with procedural personas.
 import os
 import json
 from datetime import datetime
-from datacore.llm.client import LLMClient
+from datacore.llm.client import LLMClient, run_concurrent
 from datacore.config.settings import config
 from datacore.config.loader import load_tool_config
 from datacore.progress import ProgressReporter
 from datacore.io.json_ops import save_json
+from datacore.io.split import split_eval, save_split
+from datacore.cleaning.dedup import exact_dedup
+from datacore.cleaning.decontamination import maybe_decontaminate
 from datacore.personas.generator import PersonaGenerator
 from datacore.topics import get_random_topic
 
@@ -28,6 +31,10 @@ DEFAULT_CONFIG = {
     "JOB_ID": "default-job",
     "ADD_SUMMARY": False,
     "SAVE_INTERVAL": 50,
+    "LLM_CONCURRENCY": 8,
+    "EVAL_SPLIT_ENABLED": False,
+    "EVAL_SPLIT_RATIO": 0.05,
+    "DECONTAMINATION_ENABLED": False,
 }
 
 DEFAULT_CONFIG = load_tool_config(DEFAULT_CONFIG, tool_name="datawriter")
@@ -40,6 +47,10 @@ DATASET_NAME = DEFAULT_CONFIG["DATASET_NAME"]
 JOB_ID = DEFAULT_CONFIG["JOB_ID"]
 ADD_SUMMARY = DEFAULT_CONFIG["ADD_SUMMARY"]
 SAVE_INTERVAL = DEFAULT_CONFIG["SAVE_INTERVAL"]
+LLM_CONCURRENCY = int(DEFAULT_CONFIG.get("LLM_CONCURRENCY", 8))
+EVAL_SPLIT_ENABLED = bool(DEFAULT_CONFIG.get("EVAL_SPLIT_ENABLED", False))
+EVAL_SPLIT_RATIO = float(DEFAULT_CONFIG.get("EVAL_SPLIT_RATIO", 0.05))
+DECONTAMINATION_ENABLED = bool(DEFAULT_CONFIG.get("DECONTAMINATION_ENABLED", False))
 
 OUTPUT_PATH = "." # Save files to the current job directory
 
@@ -97,26 +108,17 @@ if __name__ == "__main__":
     print(f"Output directory: {OUTPUT_PATH}\n")
     doc_reporter = ProgressReporter(total=DOCUMENT_COUNT, phase="Generating documents")
 
-    for i in range(DOCUMENT_COUNT):
-        if i < resume_from:
-            doc_reporter.update(i + 1)
-            continue
-        print(f"=== Generating document {i+1} of {DOCUMENT_COUNT} ===", flush=True)
-        doc_reporter.update(i + 1)
-        
+    def _generate_one(i):
         # Generate persona and document type
         system_prompt, doc_type = persona_gen.generate_writer_persona()
-        
-        # Generate writing style (no flush needed here as it returns a string)
+
+        # Generate writing style
         style = persona_gen.generate_writing_style()
-        
+
         # Select topic with tier weighting
         topic_string, tier = get_random_topic(tier_weights=TIER_WEIGHTS)
-        
-        # Build system prompt with style
+
         full_system_prompt = f"{system_prompt} Always respond as that persona, in a {style} style. Incorporate these contextual elements in a natural way, without forced mentions."
-        
-        # Build user prompt with token length guidance
         token_range_guidance = f"Your response should be between {MIN_TOKENS} and {MAX_TOKENS} tokens in length. "
 
         user_prompt = (
@@ -133,20 +135,15 @@ if __name__ == "__main__":
             f"Do not acknowledge the task, include any notes or comments, only respond with the in-character text."
         )
 
-        # Generate content (remove min_tokens parameter)
         response = client.call(
             prompt=user_prompt,
             system_prompt=full_system_prompt,
             temperature=TEMPERATURE,
             max_tokens=MAX_TOKENS
         )
-        
-        # Create entry
-        entry = {
-            "persona": {
-                "description": system_prompt,
-                "style": style,
-            },
+
+        return {
+            "persona": {"description": system_prompt, "style": style},
             "doc_type": doc_type,
             "topic": topic_string,
             "tier": tier,
@@ -155,27 +152,35 @@ if __name__ == "__main__":
             "_tool": "datawriter",
             "_version": "2.0",
         }
-        
-        print(f"Generated a tier {tier} {doc_type}:")
-        print(f"  {response[:100]}...\n", flush=True)
-        
-        all_entries.append(entry)
 
-        if SAVE_INTERVAL > 0 and len(all_entries) % SAVE_INTERVAL == 0:
-            save_json({"generated_count": i + 1, "entries": all_entries}, checkpoint_path)
+    # Batched so the checkpoint's generated_count stays meaningful under concurrency:
+    # a crash mid-batch regenerates at most one batch of documents on resume.
+    pending = [i for i in range(DOCUMENT_COUNT) if i >= resume_from]
+    for i in range(resume_from):
+        doc_reporter.update(i + 1)
+
+    print(f"Generating {len(pending)} documents (concurrency={LLM_CONCURRENCY})...")
+    for batch_start in range(0, len(pending), LLM_CONCURRENCY):
+        batch = pending[batch_start:batch_start + LLM_CONCURRENCY]
+        entries = run_concurrent(batch, _generate_one, max_workers=LLM_CONCURRENCY)
+
+        for i, entry in zip(batch, entries):
+            doc_reporter.update(i + 1)
+            print(f"Generated document {i + 1} of {DOCUMENT_COUNT}: a tier {entry['tier']} {entry['doc_type']}")
+            print(f"  {entry['text'][:100]}...\n", flush=True)
+            all_entries.append(entry)
+
+        if SAVE_INTERVAL > 0:
+            save_json({"generated_count": batch[-1] + 1, "entries": all_entries}, checkpoint_path)
             print(f"  [checkpoint] Saved {len(all_entries)} documents.", flush=True)
 
     # Generate summaries if requested
     if ADD_SUMMARY:
         print(f"=== Generating summaries for {len(all_entries)} documents ===", flush=True)
-        for i, entry in enumerate(all_entries):
-            print(f"  Summarizing document {i+1} of {len(all_entries)}...", flush=True)
-
-            # Truncate very long texts (keep first ~3000 tokens worth of chars as safety measure)
+        def _summarize_one(entry):
             text_to_summarize = entry['text']
             if len(text_to_summarize) > 12000:  # Rough char estimate for ~3k tokens
                 text_to_summarize = text_to_summarize[:12000] + "\n\n[Text truncated for summarization]"
-                print(f"  Warning: Document truncated for summarization (original length: {len(entry['text'])} chars)", flush=True)
 
             summary_user_prompt = (
                 f"Summarize the following text concisely, ensuring key points and sentiments are carried over. "
@@ -189,27 +194,35 @@ if __name__ == "__main__":
                     prompt=summary_user_prompt,
                     system_prompt="You are a helpful assistant tasked with summarizing text concisely.",
                     temperature=0.5,
-                    max_tokens=600  # Increased from 250 to allow more room
+                    max_tokens=600
                 )
-
-                # Validate response
-                if summary_response and summary_response.strip():
-                    entry["summary"] = summary_response.strip()
-                    print(f"  Summary: {summary_response[:100]}...\n", flush=True)
-                else:
-                    entry["summary"] = "[Summary generation failed - empty response]"
-                    print(f"  Warning: Empty summary response for document {i+1}\n", flush=True)
-
+                return summary_response.strip() if summary_response and summary_response.strip() else None
             except Exception as e:
-                entry["summary"] = f"[Summary generation failed - error: {str(e)}]"
-                print(f"  Error summarizing document {i+1}: {e}\n", flush=True)
+                return f"[Summary generation failed - error: {str(e)}]"
+
+        def _on_summary(i, entry, summary):
+            if summary is None:
+                entry["summary"] = "[Summary generation failed - empty response]"
+                print(f"  Warning: Empty summary response for document {i + 1}\n", flush=True)
+            else:
+                entry["summary"] = summary
+                print(f"  [{i + 1}/{len(all_entries)}] Summary: {summary[:100]}...\n", flush=True)
+
+        run_concurrent(all_entries, _summarize_one, max_workers=LLM_CONCURRENCY, on_result=_on_summary)
+
+    # Dataset-level dedup + eval split
+    all_entries = exact_dedup(
+        all_entries, key_fn=lambda e: e["text"].strip().lower(), required_fn=lambda e: [e["text"]]
+    )
+    all_entries = maybe_decontaminate(all_entries, text_fn=lambda e: e["text"], enabled=DECONTAMINATION_ENABLED)
+    train_data, eval_data = split_eval(all_entries, EVAL_SPLIT_RATIO if EVAL_SPLIT_ENABLED else 0)
 
     # Save results
     unique_id = generate_unique_id()
     filename = f"{DATASET_NAME}_{unique_id}_{DOCUMENT_COUNT}.json"
     filepath = os.path.join(OUTPUT_PATH, filename)
 
-    save_json(all_entries, filepath)
+    filepath, eval_path = save_split(train_data, eval_data, filepath)
 
     if os.path.exists(checkpoint_path):
         os.remove(checkpoint_path)
@@ -219,4 +232,6 @@ if __name__ == "__main__":
 
     print(f"\n=== Saved {DOCUMENT_COUNT} generated documents ===")
     print(f"File: {filepath}")
+    if eval_path:
+        print(f"Eval split: {eval_path} ({len(eval_data)} entries, {len(train_data)} train)")
     print(f"Token usage: {usage['total_tokens']:,} total ({usage['prompt_tokens']:,} prompt / {usage['completion_tokens']:,} completion)")

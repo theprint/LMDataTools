@@ -4,6 +4,7 @@ import os
 import sys
 from tqdm import tqdm
 from datacore.io.json_ops import DatasetFormatter
+from datacore.io.split import split_eval, save_split
 from datacore.progress import ProgressReporter
 
 def main():
@@ -16,6 +17,8 @@ def main():
         target_format = config.get("target_format", "alpaca")
         dataset_name = config.get("dataset_name", "reformatted-dataset")
         import_path = config.get("import_path", "import")
+        eval_split_enabled = config.get("eval_split_enabled", False)
+        eval_split_ratio = config.get("eval_split_ratio", 0.05)
 
         # Find the uploaded file
         input_file = None
@@ -86,13 +89,17 @@ def main():
         for entry in output_data:
             entry.pop('_reformatted', None)
 
-        # Save the converted data
+        # Save the converted data (single file, or an _train/_eval pair when the
+        # eval-split option is enabled)
+        train_data, eval_data = split_eval(output_data, eval_split_ratio if eval_split_enabled else 0)
+
         output_filename = f"{dataset_name}.json"
-        with open(output_filename, 'w', encoding='utf-8') as f:
-            json.dump(output_data, f, indent=2)
+        output_filename, eval_filename = save_split(train_data, eval_data, output_filename)
 
         print(f"Successfully reformatted {len(output_data)} entries.")
         print(f"Output saved to {output_filename}")
+        if eval_filename:
+            print(f"Eval split saved to {eval_filename} ({len(eval_data)} entries, {len(train_data)} train)")
 
     except Exception as e:
         print(f"An unexpected error occurred: {e}", file=sys.stderr)

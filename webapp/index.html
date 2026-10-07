@@ -165,6 +165,41 @@
                     <label for="pref_save_interval">Default Save Interval</label>
                     <input type="number" id="pref_save_interval" value="250" min="10" max="5000">
                 </div>
+                <div class="form-group">
+                    <label for="pref_llm_concurrency">Max Concurrent LLM Requests</label>
+                    <input type="number" id="pref_llm_concurrency" value="8" min="1" max="32">
+                    <p style="color: #8a93a2; font-size: 12px; margin-top: 5px;">
+                        How many requests each job sends to the LLM at once. Lower this if you're hitting
+                        rate limits (common on OpenRouter's free tier) — 1 makes generation fully sequential,
+                        matching the old one-request-at-a-time behavior. Higher values speed up generation
+                        against providers/local servers that can handle it.
+                    </p>
+                </div>
+                <div class="form-group">
+                    <label>
+                        <input type="checkbox" id="pref_decontamination_enabled" style="margin-right:6px;">
+                        Check generated datasets against common eval benchmarks
+                    </label>
+                    <p style="color: #8a93a2; font-size: 12px; margin-top: 5px;">
+                        Removes entries that overlap with MMLU, GSM8K, HellaSwag, or TruthfulQA before saving.
+                        Off by default — it downloads and scans a real benchmark corpus, which adds real time
+                        to every job and isn't always relevant. Applies to every tool's output when enabled.
+                    </p>
+                </div>
+                <div class="form-group">
+                    <label>
+                        <input type="checkbox" id="pref_job_retention_enabled" style="margin-right:6px;" onchange="window.toggleJobRetentionCount && window.toggleJobRetentionCount()">
+                        Automatically limit the number of kept jobs
+                    </label>
+                    <p style="color: #8a93a2; font-size: 12px; margin-top: 5px;">
+                        Deletes the oldest completed/failed job folders once you have more than the count
+                        below. A job that's still running is never deleted, no matter how old.
+                    </p>
+                </div>
+                <div class="form-group" id="pref_job_retention_count_group" style="display:none;">
+                    <label for="pref_job_retention_count">Jobs to Keep</label>
+                    <input type="number" id="pref_job_retention_count" value="20" min="1" max="1000">
+                </div>
                 <button class="btn-primary" id="save-prefs-btn">Save Preferences</button>
             </div>
 

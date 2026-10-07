@@ -158,3 +158,28 @@ def has_bad_patterns(text: str) -> bool:
     
     text_lower = text.lower()
     return any(pattern in text_lower for pattern in bad_patterns)
+
+
+# A reasoning block, closed or left open by a truncated generation.
+_THINK_BLOCK = re.compile(r'<think>.*?(?:</think>|$)', re.DOTALL)
+
+
+def is_blank_response(text) -> bool:
+    """
+    Check whether a response carries no actual content.
+
+    A response is blank if it is None, empty, whitespace-only, or contains
+    nothing but <think>...</think> reasoning (including a block cut off before
+    its closing tag) -- i.e. the model produced no answer.
+
+    Args:
+        text: Response text (any non-string, non-None value counts as content)
+
+    Returns:
+        True if there is no usable response text
+    """
+    if text is None:
+        return True
+    if not isinstance(text, str):
+        return False
+    return not _THINK_BLOCK.sub('', text).strip()

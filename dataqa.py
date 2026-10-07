@@ -8,12 +8,15 @@ import re
 import requests
 from datetime import datetime
 from bs4 import BeautifulSoup
-from datacore.llm.client import LLMClient
+from datacore.llm.client import LLMClient, run_concurrent
 from datacore.config.settings import config
 from datacore.config.loader import load_tool_config
 from datacore.progress import ProgressReporter
 from datacore.io.json_ops import save_json, load_json
 from datacore.io.formats import apply_output_format
+from datacore.io.split import split_eval, save_split
+from datacore.cleaning.dedup import exact_dedup
+from datacore.cleaning.decontamination import maybe_decontaminate
 from datacore.personas.loader import get_persona
 from datacore.personas.prompt_manager import inject_persona_into_prompt
 from datacore.cleaning.html import clean_html
@@ -107,6 +110,10 @@ DEFAULT_CONFIG = {
     "USE_PERSONA": False,
     "PERSONA_NAME": "Socratic Tutor",
     "OUTPUT_FORMAT": "alpaca",
+    "LLM_CONCURRENCY": 8,
+    "EVAL_SPLIT_ENABLED": False,
+    "EVAL_SPLIT_RATIO": 0.05,
+    "DECONTAMINATION_ENABLED": False,
 }
 
 DEFAULT_CONFIG = load_tool_config(DEFAULT_CONFIG, tool_name="dataqa")
@@ -285,50 +292,58 @@ def generate_qa_for_chunk(client, content, perspectives):
     qa_pairs.extend(high_level_qa_pairs)
     print(f"        - Added {len(high_level_qa_pairs)} high-level pairs.")
 
-    # Step 2: Generate Follow-Up Questions
-    print("      - Generating follow-up Q&A...")
-    for question, answer in high_level_qa_pairs:
+    concurrency = int(DEFAULT_CONFIG.get("LLM_CONCURRENCY", 8))
+
+    # Step 2: Generate Follow-Up Questions (one independent call per high-level pair)
+    print(f"      - Generating follow-up Q&A (concurrency={concurrency})...")
+
+    def _follow_up_worker(pair):
+        question, answer = pair
         follow_up_prompt = (
             f"Generate more detailed follow-up question and answer pairs to this question: {question}.\n"
             f"Both question and answer must be worded to stand alone and written with "
             f"{DEFAULT_CONFIG['TARGET_AUDIENCE']} as the target audience. Do NOT number or group questions and answers."
             f" Go deep into details, techniques and specifics, and provide in-depth, detailed answers"
-            f" to each generated question. Add step-by-step instructions if necessary." 
+            f" to each generated question. Add step-by-step instructions if necessary."
             f"{formatting_instructions}\n"
             f"To re-iterate, we need standalone follow-up Q&A sets that dig into this original question and answer:\n"
             f" Q: {question}\n"
             f" A: {answer}"
         )
         follow_up_response = client.call(prompt=follow_up_prompt, temperature=0.7, max_tokens=8000)
-        follow_up_qa_pairs = extract_qa_pairs(follow_up_response)
+        return extract_qa_pairs(follow_up_response)
+
+    def _follow_up_on_result(index, pair, follow_up_qa_pairs):
         qa_pairs.extend(follow_up_qa_pairs)
         if follow_up_qa_pairs:
-            print(f"        - Added {len(follow_up_qa_pairs)} follow-up pairs for: '{question[:50]}...'")
+            print(f"        - Added {len(follow_up_qa_pairs)} follow-up pairs for: '{pair[0][:50]}...'")
 
-    # Step 3: Generate Perspective-Based Questions
-    print("      - Generating perspective-based Q&A...")
-    for perspective in perspectives:
+    run_concurrent(high_level_qa_pairs, _follow_up_worker, max_workers=concurrency,
+                    on_result=_follow_up_on_result)
+
+    # Step 3: Generate Perspective-Based Questions (one independent call per perspective)
+    print(f"      - Generating perspective-based Q&A (concurrency={concurrency})...")
+
+    def _perspective_worker(perspective):
         prompt = (
             f"Generate standalone sets of questions and their detailed answers. "
             f"Focus on questions that would likely be asked by {perspective}, "
-            f"and base your responses on the following content:\n\n{content}\n\n" 
+            f"and base your responses on the following content:\n\n{content}\n\n"
             f"{formatting_instructions} "
             "Remember, you MUST precede all questions with Q: and precede answers with A: "
             "or the entire response will be discarded."
         )
-        
-        response = client.call(
-            prompt=prompt,
-            temperature=0.6,
-            max_tokens=8000
-        )
-        
-        pairs = extract_qa_pairs(response)
+        response = client.call(prompt=prompt, temperature=0.6, max_tokens=8000)
+        return extract_qa_pairs(response)
+
+    def _perspective_on_result(index, perspective, pairs):
         qa_pairs.extend(pairs)
-        
         if pairs:
             print(f"        - Generated {len(pairs)} pairs from perspective: {perspective}")
-    
+
+    run_concurrent(perspectives, _perspective_worker, max_workers=concurrency,
+                    on_result=_perspective_on_result)
+
     return qa_pairs
 
 
@@ -383,6 +398,19 @@ def validate_qa_pair(question, answer):
     return True, "valid"
 
 
+_CONFIDENCE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "confidence": {
+            "type": "number",
+            "description": "Quality confidence from 0.0 (poor) to 1.0 (excellent), inclusive.",
+        }
+    },
+    "required": ["confidence"],
+    "additionalProperties": False,
+}
+
+
 def calculate_confidence(client, question, answer):
     """Calculate confidence score for Q&A pair."""
     prompt = (
@@ -391,24 +419,19 @@ def calculate_confidence(client, question, answer):
         "Consider:\n"
         "- Is the answer accurate and complete?\n"
         "- Does it directly address the question?\n"
-        "- Is it well-formatted and clear?\n\n"
-        "Respond with ONLY a number between 0.0 and 1.0, nothing else."
+        "- Is it well-formatted and clear?"
     )
-    
+
     try:
-        response = client.call(
+        result = client.call_structured(
             prompt=prompt,
+            schema=_CONFIDENCE_SCHEMA,
+            schema_name="qa_confidence",
             temperature=0.3,
-            max_tokens=150
+            max_tokens=150,
         )
-
-        score_str = re.search(r'0?\.\d+|[01]\.?\d*', response)
-        if not score_str:
-            print(f"    [confidence] Could not parse score from response: {response[:100]!r}")
-            return 0.0
-
-        score = float(score_str.group())
-        return round(score, 4)
+        score = float(result["confidence"])
+        return round(max(0.0, min(1.0, score)), 4)
     except Exception as e:
         print(f"    [confidence] API call failed: {e}")
         return 0.0
@@ -605,50 +628,65 @@ if __name__ == "__main__":
                 print(f"      → Accumulated total for source: {len(all_pairs_for_source)} pairs from {chunk_idx + 1} chunks")
                 _snapshot_current(chunk_idx + 1, validation_index)
 
-            # Validate and score all pairs for the URL (resumable from validation_index)
+            # Validate and score all pairs for the URL (resumable from validation_index).
+            # Confidence scoring (the LLM call) runs concurrently within each batch of
+            # LLM_CONCURRENCY pairs; validation_index only advances at batch boundaries,
+            # so a crash mid-batch re-validates at most one batch's worth of pairs on
+            # resume rather than losing fine-grained position — validation is idempotent,
+            # so that's a cost in wasted calls, not a correctness issue.
+            concurrency = int(DEFAULT_CONFIG.get("LLM_CONCURRENCY", 8))
             print(f"\n  Validating {len(all_pairs_for_source)} pairs from {len(chunks)} chunks for {source}"
                   + (f" (resuming at index {validation_index})" if validation_index > 0 else "")
-                  + "...")
+                  + f" (concurrency={concurrency})...")
 
             i = validation_index
             while i < len(all_pairs_for_source):
-                question, answer = all_pairs_for_source[i]
-                i += 1
-                total_pairs_validated += 1
+                batch = all_pairs_for_source[i:i + concurrency]
 
-                is_valid, reason = validate_qa_pair(question, answer)
+                # Cheap local checks first — no need to spend an LLM call on a pair
+                # that's already going to be rejected.
+                candidates = []
+                for question, answer in batch:
+                    total_pairs_validated += 1
+                    is_valid, reason = validate_qa_pair(question, answer)
+                    if not is_valid:
+                        print(f"    Rejected: {reason}")
+                    else:
+                        candidates.append((question, answer))
 
-                if not is_valid:
-                    print(f"    Rejected: {reason}")
-                else:
-                    # Calculate confidence
-                    confidence = calculate_confidence(client, question, answer)
+                def _confidence_worker(pair):
+                    question, answer = pair
+                    return calculate_confidence(client, question, answer)
 
+                confidences = run_concurrent(candidates, _confidence_worker, max_workers=concurrency)
+
+                for (question, answer), confidence in zip(candidates, confidences):
                     if confidence < DEFAULT_CONFIG.get("CONFIDENCE_THRESHOLD", 0.68):
                         print(f"    Rejected: low confidence ({confidence})")
-                    else:
-                        # Extract keywords
-                        combined_text = f"{question} {answer}"
-                        keywords = extract_keywords(combined_text)
+                        continue
 
-                        # Create entry
-                        entry = {
-                            "question": question,
-                            "answer": answer,
-                            "source": source,
-                            "confidence": confidence,
-                            "keywords": keywords,
-                            "_tool": "dataqa",
-                            "_version": "2.0",
-                        }
+                    combined_text = f"{question} {answer}"
+                    keywords = extract_keywords(combined_text)
 
-                        all_qa_data.append(entry)
-                        all_keywords.append(keywords)
-                        qa_count_since_save += 1
-                        total_pairs_added += 1
-                        print(f"    [ADDED] (confidence: {confidence})")
+                    entry = {
+                        "question": question,
+                        "answer": answer,
+                        "source": source,
+                        "confidence": confidence,
+                        "keywords": keywords,
+                        "_tool": "dataqa",
+                        "_version": "2.0",
+                    }
 
-                # Checkpoint if needed (saves dataset + advances validation_index)
+                    all_qa_data.append(entry)
+                    all_keywords.append(keywords)
+                    qa_count_since_save += 1
+                    total_pairs_added += 1
+                    print(f"    [ADDED] (confidence: {confidence})")
+
+                i += len(batch)
+
+                # Checkpoint after each batch (saves dataset + advances validation_index)
                 if DEFAULT_CONFIG.get("SAVE_INTERVAL", 10) > 0 and qa_count_since_save >= DEFAULT_CONFIG.get("SAVE_INTERVAL", 10):
                     save_checkpoint(all_qa_data, dataset_file)
                     qa_count_since_save = 0
@@ -685,15 +723,34 @@ if __name__ == "__main__":
             print("\n⚠️  No Q&A pairs generated. Exiting.")
             exit(1)
         
+        # Dataset-level exact dedup across the whole run — extract_qa_pairs() only
+        # catches duplicates the model repeats within a single response; this catches
+        # the same question/answer resurfacing across different chunks/perspectives.
+        all_qa_data = exact_dedup(
+            all_qa_data, key_fn=lambda e: (e["question"].strip().lower(), e["answer"].strip().lower()),
+            required_fn=lambda e: [e["answer"]],
+        )
+        all_qa_data = maybe_decontaminate(
+            all_qa_data, text_fn=lambda e: f"{e['question']} {e['answer']}",
+            enabled=DEFAULT_CONFIG.get("DECONTAMINATION_ENABLED", False),
+        )
+
+        eval_ratio = DEFAULT_CONFIG.get("EVAL_SPLIT_RATIO", 0.05) if DEFAULT_CONFIG.get("EVAL_SPLIT_ENABLED") else 0
+        train_data, eval_data = split_eval(all_qa_data, eval_ratio)
+
         # Save final version with proper naming
         size_k = round(len(all_qa_data) / 1000, 2)
-        data_to_save, fmt = apply_output_format(
-            all_qa_data, DEFAULT_CONFIG.get("OUTPUT_FORMAT", "alpaca"),
-            instruction_key="question", output_key="answer",
+        output_format = DEFAULT_CONFIG.get("OUTPUT_FORMAT", "alpaca")
+        train_out, fmt = apply_output_format(
+            train_data, output_format, instruction_key="question", output_key="answer",
         )
+        eval_out, _ = apply_output_format(
+            eval_data, output_format, instruction_key="question", output_key="answer",
+        ) if eval_data else ([], fmt)
+
         final_file = os.path.join(OUTPUT_PATH, f"{DEFAULT_CONFIG['DATASET_NAME']}-{size_k}k-{fmt}.json")
-        save_json(data_to_save, final_file)
-        
+        final_file, eval_path = save_split(train_out, eval_out, final_file)
+
         # README.md is generated centrally by the webapp via datacore.io.readme
         # after the job completes; the tool no longer writes its own.
 
@@ -706,6 +763,8 @@ if __name__ == "__main__":
         print(f"TOKENS {usage['prompt_tokens']}/{usage['completion_tokens']}", flush=True)
 
         print(f"\nFinal dataset: {final_file}")
+        if eval_path:
+            print(f"Eval split: {eval_path} ({len(eval_data)} entries, {len(train_data)} train)")
         print(f"Total Q&A pairs: {len(all_qa_data)}")
         print(f"Token usage: {usage['total_tokens']:,} total ({usage['prompt_tokens']:,} prompt / {usage['completion_tokens']:,} completion)")
         print("\n" + "=" * 60)

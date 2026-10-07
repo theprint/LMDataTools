@@ -11,6 +11,7 @@ single-paragraph summary, grounded in real samples, can be built with
 from __future__ import annotations
 
 import json
+import os
 import random
 from datetime import datetime
 from typing import Optional
@@ -141,6 +142,25 @@ def _select_sample_entries(data: list, budget_chars: int = 1500) -> list:
     return selected
 
 
+def _find_split_pair(data_file_contents: dict) -> tuple[Optional[str], Optional[str]]:
+    """Detect a ``{stem}_train.<ext>`` / ``{stem}_eval.<ext>`` output pair.
+
+    Tools write this pair when EVAL_SPLIT_ENABLED is on (see
+    datacore/io/split.py:save_split). Returns (train_file, eval_file), or
+    (None, None) if no such pair is present — e.g. split disabled, or only
+    one half of the pair somehow made it into the zip.
+    """
+    for filename, data in data_file_contents.items():
+        if not isinstance(data, list):
+            continue
+        root, ext = os.path.splitext(filename)
+        if root.endswith("_train"):
+            eval_name = root[: -len("_train")] + "_eval" + ext
+            if isinstance(data_file_contents.get(eval_name), list):
+                return filename, eval_name
+    return None, None
+
+
 # ── Public API ───────────────────────────────────────────────────────────────
 
 def generate_dataset_summary(
@@ -245,16 +265,39 @@ def generate_standard_readme(
         except Exception:
             pass
 
-    # Introspect entry keys, count, and filename from the first data file
+    # Detect a train/eval split pair (see datacore/io/split.py). When present,
+    # structure is introspected from the train file and both files/counts are
+    # surfaced separately below instead of treating them as one dataset.
+    train_file, eval_file = _find_split_pair(data_file_contents)
+    split_info: Optional[dict] = None
+
     entry_keys    = []
     entry_count   = 0
     data_filename = ""
-    for filename, data in data_file_contents.items():
-        if isinstance(data, list) and data:
-            entry_keys    = list(data[0].keys())
-            entry_count   = len(data)
-            data_filename = filename
-            break
+
+    if train_file and eval_file:
+        train_data = data_file_contents[train_file]
+        eval_data  = data_file_contents[eval_file]
+        split_info = {
+            "train_file":  train_file,
+            "train_count": len(train_data),
+            "eval_file":   eval_file,
+            "eval_count":  len(eval_data),
+        }
+        entry_count   = split_info["train_count"] + split_info["eval_count"]
+        data_filename = train_file
+        if train_data:
+            entry_keys = list(train_data[0].keys())
+        elif eval_data:
+            entry_keys = list(eval_data[0].keys())
+    else:
+        # No split — introspect entry keys, count, and filename from the first data file
+        for filename, data in data_file_contents.items():
+            if isinstance(data, list) and data:
+                entry_keys    = list(data[0].keys())
+                entry_count   = len(data)
+                data_filename = filename
+                break
 
     all_tags = ["synthetic", "llm-generated", "lmdatatools"] + extra_tags
 
@@ -295,6 +338,14 @@ def generate_standard_readme(
         "| | |",
         "|---|---|",
         f"| **Entries** | {entry_count:,} |",
+    ]
+    if split_info:
+        eval_pct = (split_info["eval_count"] / entry_count * 100) if entry_count else 0
+        body.append(
+            f"| **Validation split** | {eval_pct:.1f}% held out "
+            f"({split_info['train_count']:,} train / {split_info['eval_count']:,} eval) |"
+        )
+    body += [
         f"| **Created** | {created_at} |",
         f"| **Format**  | JSON |",
         f"| **Tool**    | {display_name} |",
@@ -330,7 +381,24 @@ def generate_standard_readme(
             body.append("")
 
     # Usage snippet
-    if data_filename:
+    if split_info:
+        body += [
+            "## Usage",
+            "",
+            "```python",
+            "import json",
+            "",
+            f'with open("{split_info["train_file"]}") as f:',
+            "    train_data = json.load(f)",
+            f'with open("{split_info["eval_file"]}") as f:',
+            "    eval_data = json.load(f)",
+            "",
+            'print(f"Loaded {len(train_data)} train / {len(eval_data)} eval entries")',
+            "print(train_data[0])",
+            "```",
+            "",
+        ]
+    elif data_filename:
         body += [
             "## Usage",
             "",
