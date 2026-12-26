@@ -12,6 +12,7 @@ services:
       # Editable catalogs, mounted read-only so changes apply without a rebuild
       - ./personas.json:/app/personas.json:ro
       - ./topics.json:/app/topics.json:ro
+      - ./tools.json:/app/tools.json:ro
     env_file:
       - .env
     environment:

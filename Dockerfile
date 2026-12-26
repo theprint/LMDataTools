@@ -29,7 +29,7 @@ ENV HF_HOME=/app/models/huggingface
 ENV SENTENCE_TRANSFORMERS_HOME=/app/models/sentence_transformers
 
 # Create the directory to avoid any potential write permission errors on startup
-RUN mkdir -p /app/models
+RUN mkdir -p /app/models /app/jobs
 
 # Make port 8910 available to the world outside this container
 EXPOSE 8910

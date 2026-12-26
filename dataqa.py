@@ -4,11 +4,12 @@
 
 import os
 import json
+import math
 import re
 import requests
 from datetime import datetime
 from bs4 import BeautifulSoup
-from datacore.llm.client import LLMClient, run_concurrent
+from datacore.llm.client import LLMClient, NO_THINK_EXTRA_BODY, run_concurrent
 from datacore.config.settings import config
 from datacore.config.loader import load_tool_config
 from datacore.progress import ProgressReporter
@@ -412,7 +413,7 @@ _CONFIDENCE_SCHEMA = {
 
 
 def calculate_confidence(client, question, answer):
-    """Calculate confidence score for Q&A pair."""
+    """Calculate confidence score for Q&A pair (-1.0 on total failure)."""
     prompt = (
         f"Rate the quality of this Q&A pair on a scale of 0.0 to 1.0:\n\n"
         f"Q: {question}\n\nA: {answer}\n\n"
@@ -422,19 +423,25 @@ def calculate_confidence(client, question, answer):
         "- Is it well-formatted and clear?"
     )
 
-    try:
-        result = client.call_structured(
-            prompt=prompt,
-            schema=_CONFIDENCE_SCHEMA,
-            schema_name="qa_confidence",
-            temperature=0.3,
-            max_tokens=150,
-        )
-        score = float(result["confidence"])
-        return round(max(0.0, min(1.0, score)), 4)
-    except Exception as e:
-        print(f"    [confidence] API call failed: {e}")
-        return 0.0
+    for attempt in range(1, 4):
+        try:
+            result = client.call_structured(
+                prompt=prompt,
+                schema=_CONFIDENCE_SCHEMA,
+                schema_name="qa_confidence",
+                temperature=0.3,
+                max_tokens=4096,
+                extra_body=NO_THINK_EXTRA_BODY,
+            )
+            score = float(result["confidence"])
+            if not math.isfinite(score):
+                raise ValueError(f"Non-finite confidence score: {score!r}")
+            return round(max(0.0, min(1.0, score)), 4)
+        except Exception as e:
+            print(f"    [confidence] Attempt {attempt}/3 failed: {type(e).__name__}: {str(e)[:120]}")
+
+    print("    [confidence] Giving up after 3 attempts; assigning -1.0")
+    return -1.0
 
 
 def extract_keywords(text, top_n=5):
@@ -661,6 +668,9 @@ if __name__ == "__main__":
                 confidences = run_concurrent(candidates, _confidence_worker, max_workers=concurrency)
 
                 for (question, answer), confidence in zip(candidates, confidences):
+                    if confidence < 0:
+                        print("    Rejected: confidence scoring failed after retries")
+                        continue
                     if confidence < DEFAULT_CONFIG.get("CONFIDENCE_THRESHOLD", 0.68):
                         print(f"    Rejected: low confidence ({confidence})")
                         continue

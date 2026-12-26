@@ -97,6 +97,51 @@ def test_registry_loads():
     assert "query" in web.parameters["properties"]
 
 
+def test_standard_catalog_has_all_19_tools():
+    expected = {
+        # Read / retrieve (7)
+        "web_search",
+        "fetch_url",
+        "kb_search",
+        "get_document",
+        "search_files",
+        "read_file",
+        "query_database",
+        # Compute (3)
+        "execute_python",
+        "run_shell",
+        "calculator",
+        # Mutate (2)
+        "write_file",
+        "edit_file",
+        # Async / long-running (3)
+        "start_process",
+        "check_process",
+        "sleep",
+        # Manage / schedule / delegate (2)
+        "manage_cron",
+        "delegate_task",
+        # Ground / external API (2)
+        "get_current_datetime",
+        "get_weather",
+    }
+    tools = list_tools()
+    actual = {t.name for t in tools}
+    assert actual == expected, f"missing={expected - actual} extra={actual - expected}"
+    assert len(tools) == 19
+    for tool in tools:
+        assert tool.description.strip(), f"{tool.name}: empty description"
+        assert tool.domain.strip(), f"{tool.name}: empty domain"
+        params = tool.parameters
+        assert params.get("type") == "object", f"{tool.name}: parameters.type must be 'object'"
+        props = params.get("properties")
+        assert isinstance(props, dict), f"{tool.name}: parameters.properties must be a dict"
+        required = params.get("required", [])
+        assert isinstance(required, list), f"{tool.name}: parameters.required must be a list"
+        for req in required:
+            assert req in props, f"{tool.name}: required arg '{req}' not declared in properties"
+
+
 def test_parallel_validates():
     ok, errors = validate_trace(_parallel_trace())
     assert ok, errors

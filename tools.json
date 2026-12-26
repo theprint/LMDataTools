@@ -52,6 +52,21 @@
       "required": ["query"]
     }
   },
+  "get_document": {
+    "description": "Retrieve the full text and metadata of a knowledge-base document by its document id.",
+    "domain": "knowledge",
+    "tags": ["fetch", "rag", "read", "hop"],
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "doc_id": {
+          "type": "string",
+          "description": "Identifier of the document returned by kb_search."
+        }
+      },
+      "required": ["doc_id"]
+    }
+  },
   "search_files": {
     "description": "Search a codebase or filesystem for files and lines matching a pattern (grep/find).",
     "domain": "code",
@@ -71,6 +86,78 @@
       "required": ["pattern"]
     }
   },
+  "read_file": {
+    "description": "Read the contents of a file from disk, optionally scoped to a line range.",
+    "domain": "code",
+    "tags": ["files", "read", "hop"],
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Path to the file to read."
+        },
+        "start_line": {
+          "type": "integer",
+          "description": "Optional 1-based starting line number (inclusive)."
+        },
+        "end_line": {
+          "type": "integer",
+          "description": "Optional 1-based ending line number (inclusive)."
+        }
+      },
+      "required": ["path"]
+    }
+  },
+  "query_database": {
+    "description": "Execute a read-only SQL query against the structured database and return matching rows.",
+    "domain": "data",
+    "tags": ["database", "sql", "read"],
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "sql": {
+          "type": "string",
+          "description": "The SQL query to execute."
+        }
+      },
+      "required": ["sql"]
+    }
+  },
+  "execute_python": {
+    "description": "Run Python code in a sandboxed interpreter for computation, data analysis, or verification and return stdout/stderr.",
+    "domain": "compute",
+    "tags": ["code", "compute", "analysis"],
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "description": "The Python source code to execute."
+        }
+      },
+      "required": ["code"]
+    }
+  },
+  "run_shell": {
+    "description": "Execute a synchronous shell command and return its exit code, stdout, and stderr.",
+    "domain": "system",
+    "tags": ["shell", "compute"],
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string",
+          "description": "The shell command line to run."
+        },
+        "working_dir": {
+          "type": "string",
+          "description": "Optional working directory for the command."
+        }
+      },
+      "required": ["command"]
+    }
+  },
   "calculator": {
     "description": "Evaluate an arithmetic or mathematical expression and return the numeric result.",
     "domain": "math",
@@ -84,6 +171,174 @@
         }
       },
       "required": ["expression"]
+    }
+  },
+  "write_file": {
+    "description": "Create or overwrite a file on disk with the given content.",
+    "domain": "code",
+    "tags": ["files", "mutate"],
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Path of the file to create or overwrite."
+        },
+        "content": {
+          "type": "string",
+          "description": "Full text content to write to the file."
+        }
+      },
+      "required": ["path", "content"]
+    }
+  },
+  "edit_file": {
+    "description": "Apply a targeted patch or edit to an existing file on disk.",
+    "domain": "code",
+    "tags": ["files", "mutate", "hop"],
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Path of the existing file to edit."
+        },
+        "patch": {
+          "type": "string",
+          "description": "Unified diff or targeted replacement patch to apply."
+        }
+      },
+      "required": ["path", "patch"]
+    }
+  },
+  "start_process": {
+    "description": "Launch a long-running background process and return its job_id for later polling.",
+    "domain": "system",
+    "tags": ["async", "process", "shell"],
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string",
+          "description": "The command line to start in the background."
+        },
+        "working_dir": {
+          "type": "string",
+          "description": "Optional working directory for the process."
+        }
+      },
+      "required": ["command"]
+    }
+  },
+  "check_process": {
+    "description": "Check the status and recent output of a background process started by start_process.",
+    "domain": "system",
+    "tags": ["async", "process", "hop"],
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "job_id": {
+          "type": "string",
+          "description": "The job identifier returned by start_process."
+        }
+      },
+      "required": ["job_id"]
+    }
+  },
+  "sleep": {
+    "description": "Pause execution for a specified number of seconds before the next step (e.g. between polling calls).",
+    "domain": "system",
+    "tags": ["async", "wait"],
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "seconds": {
+          "type": "number",
+          "description": "Number of seconds to wait."
+        }
+      },
+      "required": ["seconds"]
+    }
+  },
+  "manage_cron": {
+    "description": "Create, update, delete, or list scheduled recurring cron jobs.",
+    "domain": "automation",
+    "tags": ["schedule", "manage", "mutate"],
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": ["create", "update", "delete", "list"],
+          "description": "The operation to perform on scheduled jobs."
+        },
+        "schedule": {
+          "type": "string",
+          "description": "Standard 5-field cron expression (required for create; optional for update)."
+        },
+        "command": {
+          "type": "string",
+          "description": "Command to execute on schedule (required for create; optional for update)."
+        },
+        "job_id": {
+          "type": "string",
+          "description": "Identifier of an existing cron job (required for update and delete)."
+        }
+      },
+      "required": ["action"]
+    }
+  },
+  "delegate_task": {
+    "description": "Delegate a self-contained sub-task to a specialized sub-agent and return its result.",
+    "domain": "agent",
+    "tags": ["delegate", "manage"],
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "task": {
+          "type": "string",
+          "description": "Clear description of the sub-task to perform."
+        },
+        "context": {
+          "type": "string",
+          "description": "Optional background context or constraints for the sub-agent."
+        }
+      },
+      "required": ["task"]
+    }
+  },
+  "get_current_datetime": {
+    "description": "Return the current date and time, optionally formatted for a specific timezone.",
+    "domain": "grounding",
+    "tags": ["time", "read"],
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "timezone": {
+          "type": "string",
+          "description": "Optional IANA timezone name, e.g. 'America/Los_Angeles' or 'UTC'."
+        }
+      },
+      "required": []
+    }
+  },
+  "get_weather": {
+    "description": "Fetch current weather conditions or a forecast for a given location and optional date.",
+    "domain": "external",
+    "tags": ["api", "weather", "read"],
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "location": {
+          "type": "string",
+          "description": "City, region, or postal code to check weather for."
+        },
+        "date": {
+          "type": "string",
+          "description": "Optional ISO date (YYYY-MM-DD) for forecast lookup."
+        }
+      },
+      "required": ["location"]
     }
   }
 }

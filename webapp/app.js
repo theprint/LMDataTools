@@ -408,6 +408,10 @@ let currentTool = null;
                         <h3>DataDoubler</h3>
                         <p>Expands a Q&A dataset by generating rephrased question variants with fresh answers. Each run doubles the dataset.</p>
                     </div>
+                    <div class="tool-card" data-tool="datacall">
+                        <h3>DataCall</h3>
+                        <p>Injects validated tool-calling traces (single, parallel, multi-hop, error recovery, no-tool) into an existing dataset.</p>
+                    </div>
                 </div>
             `;
 
@@ -1007,6 +1011,139 @@ let currentTool = null;
                     newConfigContent.innerHTML = formHTML;
                     initEvalSplitToggle();
                     break;
+
+                case 'datacall': {
+                    let prefFormat = 'alpaca';
+                    let toolCount = 19;
+                    try {
+                        const [prefResp, catResp] = await Promise.all([
+                            fetch('/api/settings/global/prefs'),
+                            fetch('/api/tools/catalog'),
+                        ]);
+                        if (prefResp.ok) {
+                            const prefs = await prefResp.json();
+                            prefFormat = (prefs.preferred_output_format || 'alpaca').toLowerCase();
+                        }
+                        if (catResp.ok) {
+                            const cat = await catResp.json();
+                            if (Array.isArray(cat.tools)) toolCount = cat.tools.length;
+                        }
+                    } catch (e) {
+                        console.warn('Could not load DataCall prefs/catalog:', e);
+                    }
+                    const formatCompatible = (prefFormat === 'chatml' || prefFormat === 'sharegpt');
+                    const disabledAttr = formatCompatible ? '' : 'disabled';
+                    const bannerHTML = formatCompatible
+                        ? `<p style="color: #7ee787; font-size: 12px; margin-bottom: 14px;">Output format: <strong>${prefFormat.toUpperCase()}</strong> (tool-calling compatible).</p>`
+                        : `<div class="error-message" style="margin-bottom: 16px;">DataCall requires <strong>ChatML</strong> or <strong>ShareGPT</strong> output format (currently <strong>${prefFormat.toUpperCase()}</strong>). Change <em>Preferred Output Format</em> in <strong>Settings &rarr; Preferences</strong> and save to enable.</div>`;
+
+                    formHTML += `
+                        <input type="hidden" id="datacall_format_ok" value="${formatCompatible ? '1' : '0'}">
+                        ${bannerHTML}
+                        <div class="form-group">
+                            <label>Dataset Name</label>
+                            <input type="text" id="dataset_name" value="toolcall-dataset" ${disabledAttr}>
+                        </div>
+                        <div class="form-group">
+                            <label>Source</label>
+                            <select id="source_type" onchange="toggleDataCallSourceType()" ${disabledAttr}>
+                                <option value="local" selected>Local File</option>
+                                <option value="huggingface">Hugging Face</option>
+                            </select>
+                        </div>
+                        <div class="form-group" id="datacall-local-group">
+                            <label>Source File (.json or .jsonl)</label>
+                            <input type="file" id="file" accept=".json,.jsonl" ${disabledAttr}>
+                            <p style="color: #8a93a2; font-size: 12px; margin-top: 5px;">Supports Alpaca, ShareGPT, ChatML, and Q&amp;A formats.</p>
+                        </div>
+                        <div class="form-group" id="datacall-hf-group" style="display: none;">
+                            <label>Hugging Face Dataset</label>
+                            <input type="text" id="hf_dataset" placeholder="username/dataset-name" ${disabledAttr}>
+                            <label style="margin-top: 10px;">Subset (optional)</label>
+                            <input type="text" id="hf_subset" placeholder="e.g. train, default" ${disabledAttr}>
+                        </div>
+                        <div class="form-group">
+                            <label>Toolset Mode</label>
+                            <select id="toolset_mode" onchange="toggleDataCallToolsetMode()" ${disabledAttr}>
+                                <option value="builtin" selected>Built-in Standard Catalog (${toolCount} tools)</option>
+                                <option value="synthesize">Synthesize Domain Toolset (LLM)</option>
+                                <option value="custom">Upload Custom tools.json</option>
+                            </select>
+                        </div>
+                        <div class="form-group" id="datacall-custom-tools-group" style="display: none;">
+                            <label>Custom Toolset (.json)</label>
+                            <input type="file" id="custom_tools_file" accept=".json" ${disabledAttr}>
+                            <p style="color: #8a93a2; font-size: 12px; margin-top: 5px;">Must match the tools.json schema keyed by tool name.</p>
+                        </div>
+                        <div class="form-group" id="datacall-synth-count-group" style="display: none;">
+                            <label>Number of Synthesized Tools</label>
+                            <input type="number" id="synthesize_tool_count" min="2" max="25" value="8" ${disabledAttr}>
+                        </div>
+                        <div class="form-group">
+                            <label>Trace Pattern Mode</label>
+                            <select id="pattern_mode" ${disabledAttr}>
+                                <option value="auto" selected>Auto Mix (single, parallel, multi-hop, error recovery, no-tool)</option>
+                                <option value="single">Single tool call</option>
+                                <option value="parallel">Parallel tool calls</option>
+                                <option value="multi_hop">Multi-hop sequential calls</option>
+                                <option value="error_recovery">Error recovery</option>
+                                <option value="no_tool">No tool (direct answer)</option>
+                            </select>
+                        </div>
+                        <div class="form-group">
+                            <div style="display: flex; gap: 12px;">
+                                <div style="flex: 1;">
+                                    <label>Min Tools Offered / Entry</label>
+                                    <input type="number" id="min_tools" min="1" max="50" value="4" ${disabledAttr}>
+                                </div>
+                                <div style="flex: 1;">
+                                    <label>Max Tools Offered / Entry</label>
+                                    <input type="number" id="max_tools" min="1" max="50" value="8" ${disabledAttr}>
+                                </div>
+                            </div>
+                            <p style="color: #8a93a2; font-size: 12px; margin-top: 6px;">Controls how many tools appear in each entry's <code>tools[]</code> menu (relevant tools + distractors), not how many are called &mdash; call count is driven by the pattern. Keep min &ge; 4 so the model always has relevant choices.</p>
+                        </div>
+                        <div class="form-group">
+                            <label>Save Interval</label>
+                            <input type="number" id="save_interval" min="1" value="25" ${disabledAttr}>
+                        </div>
+                        <div class="form-group">
+                            <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 6px;">
+                                <input type="checkbox" id="include_thought" ${disabledAttr}>
+                                <label for="include_thought" style="margin: 0;">Include brief assistant thought before tool calls</label>
+                            </div>
+                            <div style="display: flex; align-items: center; gap: 8px;">
+                                <input type="checkbox" id="disable_thinking" ${disabledAttr}>
+                                <label for="disable_thinking" style="margin: 0;">Disable model thinking for trace generation</label>
+                            </div>
+                        </div>
+                        ${evalSplitFieldsHTML()}
+                    `;
+                    formHTML += await buildPersonaSelector();
+                    newConfigContent.innerHTML = formHTML;
+                    initEvalSplitToggle();
+                    break;
+                }
+            }
+
+            // DataCall: hook source-type and toolset-mode toggles
+            if (tool.id === 'datacall') {
+                window.toggleDataCallSourceType = function() {
+                    const t = document.getElementById('source_type').value;
+                    const local = document.getElementById('datacall-local-group');
+                    const hf = document.getElementById('datacall-hf-group');
+                    if (local) local.style.display = (t === 'local') ? 'block' : 'none';
+                    if (hf) hf.style.display = (t === 'huggingface') ? 'block' : 'none';
+                    validateForm();
+                };
+                window.toggleDataCallToolsetMode = function() {
+                    const m = document.getElementById('toolset_mode').value;
+                    const customGrp = document.getElementById('datacall-custom-tools-group');
+                    const synthGrp = document.getElementById('datacall-synth-count-group');
+                    if (customGrp) customGrp.style.display = (m === 'custom') ? 'block' : 'none';
+                    if (synthGrp) synthGrp.style.display = (m === 'synthesize') ? 'block' : 'none';
+                    validateForm();
+                };
             }
 
             // DataDoubler: hook source-type toggle
@@ -1435,6 +1572,26 @@ let currentTool = null;
                     }
                     const runs = parseInt(config.runs, 10);
                     isValid = !!config.dataset_name && hasSource && runs >= 1 && runs <= 4;
+                    break;
+                }
+                case 'datacall': {
+                    const fmtOk = (document.getElementById('datacall_format_ok') || {}).value === '1';
+                    const srcType = (document.getElementById('source_type') || {}).value || 'local';
+                    let hasSource = false;
+                    if (srcType === 'local') {
+                        const f = document.getElementById('file');
+                        hasSource = !!(f && f.files && f.files.length > 0);
+                    } else {
+                        const hf = document.getElementById('hf_dataset');
+                        hasSource = !!(hf && hf.value.trim());
+                    }
+                    const mode = (document.getElementById('toolset_mode') || {}).value || 'builtin';
+                    let hasTools = true;
+                    if (mode === 'custom') {
+                        const tf = document.getElementById('custom_tools_file');
+                        hasTools = !!(tf && tf.files && tf.files.length > 0);
+                    }
+                    isValid = fmtOk && !!config.dataset_name && hasSource && hasTools;
                     break;
                 }
                 default:
@@ -1880,6 +2037,47 @@ let currentTool = null;
                         method: 'POST',
                         body: formData
                     });
+                } else if (currentTool.id === 'datacall') {
+                    const formData = new FormData();
+                    const srcType = document.getElementById('source_type').value;
+                    const toolsetMode = document.getElementById('toolset_mode').value;
+                    formData.append('dataset_name', config.dataset_name);
+                    formData.append('source_type', srcType);
+                    formData.append('toolset_mode', toolsetMode);
+                    formData.append('synthesize_tool_count', config.synthesize_tool_count || 8);
+                    formData.append('pattern_mode', config.pattern_mode || 'auto');
+                    formData.append('min_tools', config.min_tools || 4);
+                    formData.append('max_tools', config.max_tools || 8);
+                    formData.append('include_thought', !!config.include_thought);
+                    formData.append('disable_thinking', !!config.disable_thinking);
+                    formData.append('use_persona', !!config.use_persona);
+                    formData.append('persona_name', config.persona_name || '');
+                    formData.append('save_interval', config.save_interval || 25);
+                    formData.append('eval_split_enabled', !!config.eval_split_enabled);
+                    formData.append('eval_split_ratio', config.eval_split_ratio || 0.05);
+                    formData.append('llm_settings', JSON.stringify(config.llm_settings));
+
+                    if (srcType === 'local') {
+                        const f = document.getElementById('file').files[0];
+                        if (!f) { alert('Please select a source file.'); return; }
+                        formData.append('file', f);
+                        formData.append('hf_dataset', '');
+                        formData.append('hf_subset', '');
+                    } else {
+                        formData.append('hf_dataset', (document.getElementById('hf_dataset').value || '').trim());
+                        formData.append('hf_subset', (document.getElementById('hf_subset').value || '').trim());
+                    }
+
+                    if (toolsetMode === 'custom') {
+                        const tf = document.getElementById('custom_tools_file').files[0];
+                        if (!tf) { alert('Please select a custom tools JSON file.'); return; }
+                        formData.append('custom_tools_file', tf);
+                    }
+
+                    response = await fetch(`/api/jobs/datacall`, {
+                        method: 'POST',
+                        body: formData
+                    });
                 } else if (currentTool.id === 'datamix') {
                     const formData = new FormData();
                     const localFiles = config.__local_files__ || [];
@@ -2019,28 +2217,22 @@ let currentTool = null;
             };
         }
         
-        // Update job display
-        function updateJobDisplay(job) {
-            const jobsList = document.getElementById('jobs-list');
-            let jobDiv = document.getElementById(`job-${job.job_id}`);
+        // Build a lightweight signature so unchanged job cards are skipped on 5s polls
+        function jobRenderKey(job) {
+            const totalTokens = job.token_usage ? job.token_usage.total_tokens : '';
+            const ts = job.tool_stats;
+            const toolKey = ts && ts.entries
+                ? `${ts.entries.succeeded}/${ts.entries.attempted}:${ts.coverage ? `${ts.coverage.tools_used}/${ts.coverage.catalog_size}` : ''}`
+                : '';
+            return `${job.status}|${job.progress || 0}|${job.dataset_name}|${job.tool}|${totalTokens}|${toolKey}`;
+        }
 
-            // Remove empty state if present
-            const emptyState = jobsList.querySelector('.empty-jobs');
-            if (emptyState) {
-                emptyState.remove();
+        function renderJobCardInto(jobDiv, job) {
+            const renderKey = jobRenderKey(job);
+            if (jobDiv.dataset.renderKey === renderKey) {
+                return;
             }
-
-            if (!jobDiv) {
-                jobDiv = document.createElement('div');
-                jobDiv.id = `job-${job.job_id}`;
-                jobDiv.dataset.createdAt = job.created_at;
-
-                // Insert at correct position (newest first)
-                const existingJobs = Array.from(jobsList.children);
-                const insertBefore = existingJobs.find(el => el.dataset.createdAt < job.created_at);
-                jobsList.insertBefore(jobDiv, insertBefore || null);
-            }
-
+            jobDiv.dataset.renderKey = renderKey;
             jobDiv.className = `job-item status-${job.status}`;
 
             const statusClass = job.status === 'running'    ? 'running'   :
@@ -2053,6 +2245,25 @@ let currentTool = null;
             if (job.token_usage && job.token_usage.total_tokens > 0) {
                 const total = job.token_usage.total_tokens.toLocaleString();
                 tokenBadge = `<span class="token-badge" title="Prompt: ${job.token_usage.prompt_tokens.toLocaleString()} / Completion: ${job.token_usage.completion_tokens.toLocaleString()}">⚡ ${total} tokens</span>`;
+            }
+
+            // Build the tool-calling telemetry badge (shown on DataCall jobs when available)
+            let toolBadge = '';
+            const ts = job.tool_stats;
+            if (ts && ts.entries && ts.entries.attempted > 0) {
+                const pct = ts.entries.success_rate != null
+                    ? Math.round(ts.entries.success_rate * 100)
+                    : Math.round((ts.entries.succeeded / ts.entries.attempted) * 100);
+                const cov = ts.coverage;
+                const covText = (cov && cov.catalog_size > 0)
+                    ? ` · ${cov.tools_used}/${cov.catalog_size} tools`
+                    : '';
+                const ratio = ts.calls ? ts.calls.success_failure_ratio : '0:0';
+                const firstTryPct = ts.entries.first_try_pass_rate != null
+                    ? Math.round(ts.entries.first_try_pass_rate * 100)
+                    : 0;
+                const retries = ts.entries.total_retries || 0;
+                toolBadge = `<span class="token-badge" title="Calls ${ratio} | First-try ${firstTryPct}% | Retries ${retries}">🔧 ${pct}% valid${covText}</span>`;
             }
 
             let actionsHTML = '';
@@ -2081,6 +2292,7 @@ let currentTool = null;
                 <div class="job-header">
                     <span class="job-title">${job.dataset_name} (${job.tool})</span>
                     <div class="job-header-right">
+                        ${toolBadge}
                         ${tokenBadge}
                         <span class="job-status ${statusClass}">${job.status}</span>
                     </div>
@@ -2098,6 +2310,31 @@ let currentTool = null;
                     </div>
                 </div>
             `;
+        }
+
+        // Update job display
+        function updateJobDisplay(job) {
+            const jobsList = document.getElementById('jobs-list');
+            let jobDiv = document.getElementById(`job-${job.job_id}`);
+
+            // Remove empty state if present
+            const emptyState = jobsList.querySelector('.empty-jobs');
+            if (emptyState) {
+                emptyState.remove();
+            }
+
+            if (!jobDiv) {
+                jobDiv = document.createElement('div');
+                jobDiv.id = `job-${job.job_id}`;
+                jobDiv.dataset.createdAt = job.created_at;
+
+                // Insert at correct position (newest first)
+                const existingJobs = Array.from(jobsList.children);
+                const insertBefore = existingJobs.find(el => el.dataset.createdAt < job.created_at);
+                jobsList.insertBefore(jobDiv, insertBefore || null);
+            }
+
+            renderJobCardInto(jobDiv, job);
         }
         
         // Download job output
@@ -2518,7 +2755,31 @@ let currentTool = null;
                     emptyState.remove();
                 }
 
-                // Simple: just update all jobs every time
+                const existingNodes = jobsList.querySelectorAll('.job-item');
+                if (existingNodes.length === 0) {
+                    // Initial render: /api/jobs is already sorted newest-first, so batch
+                    // all cards into a single DocumentFragment (one reflow, O(n)).
+                    const fragment = document.createDocumentFragment();
+                    data.jobs.forEach(job => {
+                        const jobDiv = document.createElement('div');
+                        jobDiv.id = `job-${job.job_id}`;
+                        jobDiv.dataset.createdAt = job.created_at;
+                        renderJobCardInto(jobDiv, job);
+                        fragment.appendChild(jobDiv);
+                    });
+                    jobsList.appendChild(fragment);
+                    return;
+                }
+
+                // Remove any DOM cards whose jobs no longer exist on the server
+                const liveIds = new Set(data.jobs.map(j => `job-${j.job_id}`));
+                existingNodes.forEach(node => {
+                    if (!liveIds.has(node.id)) {
+                        node.remove();
+                    }
+                });
+
+                // Incremental update: unchanged cards are skipped in O(1)
                 data.jobs.forEach(updateJobDisplay);
 
             } catch (error) {
@@ -2699,6 +2960,9 @@ let currentTool = null;
                     alert('Preferences saved!');
                 }
                 if (typeof loadJobs === 'function') loadJobs(); // refresh the visible job list if any were deleted
+                if (currentTool && currentTool.id === 'datacall') {
+                    showToolConfig(currentTool, true);
+                }
             } catch (e) {
                 alert(`Error saving preferences: ${e.message}`);
             }
@@ -2802,8 +3066,8 @@ let currentTool = null;
         });
 
         // ── Initialize ───────────────────────────────────────────────────────
-        loadSettings();
         loadJobs();
+        loadSettings();
         showOverviewPage(); // Show overview page on initial load
         setInterval(loadJobs, 5000); // Refresh every 5 seconds
 

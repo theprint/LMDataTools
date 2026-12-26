@@ -4,6 +4,8 @@ Web interface for DataSynthesis Suite
 """
 from datapersona import DEFAULT_CONFIG as DATAPERSONA_DEFAULTS
 from datacore.io.readme import generate_standard_readme, generate_dataset_summary
+from datacore.tools.metrics import parse_tool_stats_line
+from datacore.tools.registry import list_tools as list_tool_catalog
 from openai import OpenAI # Import OpenAI client for model listing
 from fastapi import FastAPI, BackgroundTasks, HTTPException, WebSocket, File, UploadFile, Form
 from starlette.websockets import WebSocketDisconnect
@@ -42,6 +44,7 @@ async def recover_stale_jobs():
                 meta["error"] = "Job interrupted: server was restarted while this job was running."
                 with open(metadata_file, "w") as f:
                     json.dump(meta, f, indent=2)
+                _cache_job_metadata(job_id, meta)
                 print(f"[startup] Marked stale job {job_id} as failed (was 'running' at restart)")
         except Exception as e:
             print(f"[startup] Could not recover job {job_id}: {e}")
@@ -53,6 +56,28 @@ active_jobs: Dict[str, dict] = {}
 active_processes: Dict[str, asyncio.subprocess.Process] = {}
 JOBS_DIR = "./jobs"
 os.makedirs(JOBS_DIR, exist_ok=True)
+
+# In-memory cache of job summaries (metadata minus the heavy `config` blob),
+# keyed by abs(JOBS_DIR) -> {job_id: summary_dict}. Avoids re-reading 100+
+# metadata.json files over the Windows/WSL2 bind mount on every 5s poll.
+_job_summary_cache: Dict[str, Dict[str, dict]] = {}
+
+
+def _summarize_job_metadata(meta: dict) -> dict:
+    """Return job metadata suitable for the /api/jobs list (omitting bulky config)."""
+    return {k: v for k, v in meta.items() if k != "config"}
+
+
+def _get_jobs_cache() -> Dict[str, dict]:
+    return _job_summary_cache.setdefault(os.path.abspath(JOBS_DIR), {})
+
+
+def _cache_job_metadata(job_id: str, meta: dict) -> None:
+    _get_jobs_cache()[job_id] = _summarize_job_metadata(meta)
+
+
+def _evict_job_cache(job_id: str) -> None:
+    _get_jobs_cache().pop(job_id, None)
 
 # User settings storage. Lives under JOBS_DIR (which is the only volume-mounted
 # path in the default docker-compose setup) so prefs survive container restarts.
@@ -216,7 +241,8 @@ def create_job_workspace(job_id: str, tool_name: str, dataset_name: str, config:
     
     with open(os.path.join(job_dir, "metadata.json"), 'w') as f:
         json.dump(metadata, f, indent=2)
-    
+
+    _cache_job_metadata(job_id, metadata)
     return job_dir
 
 
@@ -238,10 +264,30 @@ def _patch_metadata_tokens(job_id: str, prompt_tokens: int, completion_tokens: i
         meta["updated_at"] = datetime.now().isoformat()
         with open(metadata_file, "w") as f:
             json.dump(meta, f, indent=2)
+        _cache_job_metadata(job_id, meta)
         if job_id in active_jobs:
             active_jobs[job_id]["token_usage"] = meta["token_usage"]
     except Exception as e:
         print(f"[tokens] Could not save token usage for {job_id}: {e}")
+
+
+def _patch_metadata_tool_stats(job_id: str, tool_stats: dict):
+    """Persist tool-calling telemetry stats into a job's metadata.json (best-effort)."""
+    try:
+        metadata_file = os.path.join(JOBS_DIR, job_id, "metadata.json")
+        if not os.path.exists(metadata_file):
+            return
+        with open(metadata_file) as f:
+            meta = json.load(f)
+        meta["tool_stats"] = tool_stats
+        meta["updated_at"] = datetime.now().isoformat()
+        with open(metadata_file, "w") as f:
+            json.dump(meta, f, indent=2)
+        _cache_job_metadata(job_id, meta)
+        if job_id in active_jobs:
+            active_jobs[job_id]["tool_stats"] = tool_stats
+    except Exception as e:
+        print(f"[tool_stats] Could not save tool stats for {job_id}: {e}")
 
 
 def update_job_status(job_id: str, status: str, progress: int = None):
@@ -260,8 +306,9 @@ def update_job_status(job_id: str, status: str, progress: int = None):
         
         with open(metadata_file, 'w') as f:
             json.dump(metadata, f, indent=2)
-        
+
         active_jobs[job_id] = metadata
+        _cache_job_metadata(job_id, metadata)
 
 async def run_tool_subprocess(tool_name: str, job_id: str, config: dict):
     """Run a tool as subprocess with progress monitoring."""
@@ -410,6 +457,12 @@ async def run_tool_subprocess(tool_name: str, job_id: str, config: dict):
                         # Persist in metadata so the UI and README can display it
                         _patch_metadata_tokens(job_id, prompt_tok, completion_tok)
 
+                    # ── Tool-calling telemetry summary line emitted at completion ──
+                    # Format:  TOOL_STATS {json}
+                    parsed_tool_stats = parse_tool_stats_line(line_text)
+                    if parsed_tool_stats is not None:
+                        _patch_metadata_tool_stats(job_id, parsed_tool_stats)
+
                 stdout_data.append(line_text)
                 print(f"[{tool_name}] {line_text}")
 
@@ -537,7 +590,8 @@ async def list_tools():
             {"id": "dataconvo", "name": "DataConvo", "description": "Expand conversations"},
             {"id": "reformat", "name": "Reformat", "description": "Convert dataset formats"},
             {"id": "datathink", "name": "DataThink", "description": "Enhance datasets with reasoning steps"},
-            {"id": "datadoubler", "name": "DataDoubler", "description": "Expand datasets via rephrased question variants"}
+            {"id": "datadoubler", "name": "DataDoubler", "description": "Expand datasets via rephrased question variants"},
+            {"id": "datacall", "name": "DataCall", "description": "Inject tool-calling traces into datasets"}
         ]
     }
 
@@ -1092,6 +1146,129 @@ async def run_datadoubler(
     return {"job_id": job_id, "status": "starting"}
 
 
+@app.get("/api/tools/catalog")
+def get_tools_catalog():
+    """List the built-in tool catalog from tools.json."""
+    tools = list_tool_catalog()
+    return {
+        "tools": [
+            {
+                "name": t.name,
+                "description": t.description,
+                "domain": t.domain,
+                "tags": t.tags,
+            }
+            for t in tools
+        ]
+    }
+
+
+@app.post("/api/jobs/datacall")
+async def run_datacall(
+    background_tasks: BackgroundTasks,
+    dataset_name: str = Form(...),
+    source_type: str = Form("local"),
+    hf_dataset: str = Form(""),
+    hf_subset: str = Form(""),
+    toolset_mode: str = Form("builtin"),
+    synthesize_tool_count: int = Form(8),
+    pattern_mode: str = Form("auto"),
+    min_tools: int = Form(4),
+    max_tools: int = Form(8),
+    include_thought: bool = Form(False),
+    disable_thinking: bool = Form(False),
+    use_persona: bool = Form(False),
+    persona_name: Optional[str] = Form(None),
+    save_interval: int = Form(25),
+    eval_split_enabled: bool = Form(False),
+    eval_split_ratio: float = Form(0.05),
+    llm_settings: str = Form(...),
+    file: Optional[UploadFile] = File(None),
+    custom_tools_file: Optional[UploadFile] = File(None),
+):
+    """Start a DataCall job (requires ChatML or ShareGPT preferred output format)."""
+    output_format = get_global_pref("preferred_output_format", "alpaca")
+    if output_format not in ("chatml", "sharegpt"):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "DataCall requires ChatML or ShareGPT output format. "
+                "Change Preferred Output Format in Settings -> Preferences."
+            ),
+        )
+
+    if source_type == "local":
+        if not file or not file.filename:
+            raise HTTPException(status_code=400, detail="A local dataset file is required.")
+    elif source_type == "huggingface":
+        if not hf_dataset.strip():
+            raise HTTPException(status_code=400, detail="A Hugging Face dataset ID is required.")
+    else:
+        raise HTTPException(status_code=400, detail=f"Unknown source_type: {source_type}")
+
+    if toolset_mode == "custom" and (not custom_tools_file or not custom_tools_file.filename):
+        raise HTTPException(status_code=400, detail="A custom tools JSON file is required when toolset_mode is 'custom'.")
+
+    job_id = generate_job_id()
+    min_tools = max(1, int(min_tools))
+    max_tools = max(min_tools, int(max_tools))
+    synthesize_tool_count = max(2, int(synthesize_tool_count))
+
+    config_dict = {
+        "dataset_name": dataset_name,
+        "source_type": source_type,
+        "hf_dataset": hf_dataset.strip(),
+        "hf_subset": hf_subset.strip() or None,
+        "toolset_mode": toolset_mode,
+        "custom_tools_file": "custom_tools.json" if toolset_mode == "custom" else "",
+        "synthesize_tool_count": synthesize_tool_count,
+        "pattern_mode": pattern_mode,
+        "min_tools": min_tools,
+        "max_tools": max_tools,
+        "include_thought": bool(include_thought),
+        "disable_thinking": bool(disable_thinking),
+        "use_persona": bool(use_persona),
+        "persona_name": persona_name,
+        "save_interval": int(save_interval),
+        "eval_split_enabled": bool(eval_split_enabled),
+        "eval_split_ratio": float(eval_split_ratio),
+        "output_format": output_format,
+        "llm_concurrency": get_global_pref("llm_concurrency", 8),
+        "decontamination_enabled": get_global_pref("decontamination_enabled", False),
+        "job_id": job_id,
+        "llm_settings": json.loads(llm_settings),
+    }
+
+    job_dir = create_job_workspace(job_id, "datacall", dataset_name, config_dict)
+    import_dir = os.path.join(job_dir, "import")
+
+    if source_type == "local" and file and file.filename:
+        os.makedirs(import_dir, exist_ok=True)
+        with open(os.path.join(import_dir, file.filename), "wb") as buffer:
+            shutil.copyfileobj(file.file, buffer)
+
+    if toolset_mode == "custom" and custom_tools_file and custom_tools_file.filename:
+        os.makedirs(import_dir, exist_ok=True)
+        with open(os.path.join(import_dir, "custom_tools.json"), "wb") as buffer:
+            shutil.copyfileobj(custom_tools_file.file, buffer)
+
+    save_user_settings("datacall", {
+        "toolset_mode": toolset_mode,
+        "synthesize_tool_count": synthesize_tool_count,
+        "pattern_mode": pattern_mode,
+        "min_tools": min_tools,
+        "max_tools": max_tools,
+        "include_thought": bool(include_thought),
+        "disable_thinking": bool(disable_thinking),
+        "use_persona": bool(use_persona),
+        "persona_name": persona_name,
+        "save_interval": int(save_interval),
+    })
+
+    background_tasks.add_task(run_tool_subprocess, "datacall", job_id, config_dict)
+    return {"job_id": job_id, "status": "starting"}
+
+
 @app.get("/api/jobs/{job_id}")
 async def get_job_status(job_id: str):
     """Get job status."""
@@ -1218,6 +1395,7 @@ def enforce_job_retention():
         try:
             shutil.rmtree(job_dir)
             active_jobs.pop(job_id, None)
+            _evict_job_cache(job_id)
         except Exception as e:
             print(f"[retention] Failed to delete job {job_id}: {e}")
     if to_delete:
@@ -1238,23 +1416,39 @@ async def retention_preview(count: int = 20):
 
 
 @app.get("/api/jobs")
-async def list_jobs():
-    """List all jobs."""
-    jobs = []
-    for job_id in os.listdir(JOBS_DIR):
-        metadata_file = os.path.join(JOBS_DIR, job_id, "metadata.json")
-        if os.path.exists(metadata_file):
-            try:
-                with open(metadata_file, 'r') as f:
-                    jobs.append(json.load(f))
-            except (json.JSONDecodeError, ValueError) as e:
-                print(f"Warning: Skipping corrupted metadata file for job {job_id}: {e}")
-                continue
-            except Exception as e:
-                print(f"Error reading metadata file for job {job_id}: {e}")
-                continue
+def list_jobs():
+    """List all jobs (lightweight summaries, backed by an in-memory cache)."""
+    cache = _get_jobs_cache()
+    try:
+        disk_ids = {entry.name for entry in os.scandir(JOBS_DIR) if entry.is_dir()}
+    except FileNotFoundError:
+        cache.clear()
+        return {"jobs": []}
 
-    return {"jobs": sorted(jobs, key=lambda x: x["created_at"], reverse=True)}
+    # Drop entries whose directories were deleted externally
+    for stale_id in list(cache.keys()):
+        if stale_id not in disk_ids:
+            cache.pop(stale_id, None)
+
+    for job_id in disk_ids:
+        cached = cache.get(job_id)
+        # Refresh uncached jobs and active jobs; completed/failed/cancelled jobs
+        # are updated in-place via _cache_job_metadata when mutated.
+        if cached is not None and cached.get("status") not in ("running", "starting"):
+            continue
+        metadata_file = os.path.join(JOBS_DIR, job_id, "metadata.json")
+        if not os.path.exists(metadata_file):
+            continue
+        try:
+            with open(metadata_file, 'r') as f:
+                meta = json.load(f)
+            cache[job_id] = _summarize_job_metadata(meta)
+        except (json.JSONDecodeError, ValueError) as e:
+            print(f"Warning: Skipping corrupted metadata file for job {job_id}: {e}")
+        except Exception as e:
+            print(f"Error reading metadata file for job {job_id}: {e}")
+
+    return {"jobs": sorted(cache.values(), key=lambda x: x.get("created_at", ""), reverse=True)}
 
 @app.get("/api/settings/{tool_name}")
 async def get_tool_settings(tool_name: str):
@@ -1370,6 +1564,7 @@ async def clear_failed_jobs():
                     shutil.rmtree(job_dir)
                     if job_id in active_jobs:
                         del active_jobs[job_id]
+                    _evict_job_cache(job_id)
                     deleted_count += 1
                 except Exception as e:
                     print(f"ERROR: Failed to delete job {job_id}: {e}")
@@ -1388,18 +1583,19 @@ async def delete_job(job_id: str):
         shutil.rmtree(job_dir)
         if job_id in active_jobs:
             del active_jobs[job_id]
+        _evict_job_cache(job_id)
         return {"message": f"Job {job_id} deleted successfully."}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to delete job: {str(e)}")
 
 @app.get("/api/llm/models")
-async def get_llm_models(base_url: str, api_key: Optional[str] = None):
+def get_llm_models(base_url: str, api_key: Optional[str] = None):
     """Fetches a list of available models from the given LLM provider's /models endpoint."""
     try:
         if not api_key and ("localhost" in base_url or "127.0.0.1" in base_url):
             api_key = "lm-studio"
 
-        client = OpenAI(base_url=base_url, api_key=api_key)
+        client = OpenAI(base_url=base_url, api_key=api_key, timeout=8.0, max_retries=0)
         models_response = client.models.list()
         models = [model.id for model in models_response.data]
         return {"models": models}

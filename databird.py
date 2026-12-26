@@ -15,7 +15,7 @@ import sys
 import random
 import json
 import ast
-from datacore.llm.client import LLMClient, run_concurrent
+from datacore.llm.client import LLMClient, NO_THINK_EXTRA_BODY, run_concurrent
 from datacore.config.settings import config, get_tool_output_path
 from datacore.io.json_ops import save_json, load_json
 from datacore.personas.generator import PersonaGenerator
@@ -130,7 +130,7 @@ OUTPUT_FORMAT = DEFAULT_CONFIG.get("OUTPUT_FORMAT", "alpaca")
 
 # When thinking is disabled, pass this to client.call() as extra_body.
 # Supported by LM Studio for Qwen3, DeepSeek-R1, and similar reasoning models.
-_no_think = {"enable_thinking": False} if DISABLE_THINKING else None
+_no_think = NO_THINK_EXTRA_BODY if DISABLE_THINKING else None
  
 OUTPUT_PATH = "." # Save files to the current job directory
 # ============================================================================
@@ -356,7 +356,7 @@ def evaluate_question(client, question, asker, topic):
                 schema_name="question_evaluation",
                 temperature=0.5,
                 max_tokens=4096,
-                extra_body={"enable_thinking": False},  # scoring never benefits from thinking
+                extra_body=NO_THINK_EXTRA_BODY,  # scoring never benefits from thinking
             )
             score = float(result["score"])
             return max(0.0, min(1.0, score))

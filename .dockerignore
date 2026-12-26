@@ -1,0 +1,24 @@
+# Runtime data (bind-mounted via docker-compose ./jobs:/app/jobs)
+jobs/
+jobs-v2/
+
+# Local experiments and virtual environments
+sandbox/
+.venv/
+venv/
+
+# VCS, caches, and editor/assistant state
+.git/
+.claude/
+.claire/
+.pytest_cache/
+**/__pycache__/
+*.pyc
+*.pyo
+
+# Secrets and local migration logs (env vars are injected via env_file: .env)
+.env
+user_settings.json
+v2-launch.log
+watch_and_launch_v2.ps1
+docker-compose.v2-dev.yml

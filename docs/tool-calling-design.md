@@ -14,8 +14,8 @@ Three-layer build:
 3. **`USE_TOOLS` toggle** in conversation-producing generators (dataconvo, datathink)
    as a fast follow, once the engine exists.
 
-This document specifies **Phase 1 only**: the data contract + catalog. No synthesizer,
-no `datacall.py`, no webapp wiring yet — those target the stable contract Phase 1 lays down.
+> **Status:** **Phase 1**, **Phase 2**, and **Phase 2.1** are implemented and verified.
+> **Phase 3** (optional `USE_TOOLS` toggle in `dataconvo` / `datathink`) remains as a fast follow.
 
 ---
 
@@ -65,9 +65,9 @@ Internal representation stays compatible with the existing `_conversations` fast
 - The plan is a small **call graph**: groups that fire together, ordered by dependency.
 
 ### Validation
-- `validate_arguments(call, tool_def)` — arguments conform to the tool's JSON Schema.
+- `validate_arguments(call, tool_def)` — validates required keys, declared types (preventing booleans from matching `integer`/`number`), `enum` constraints, and array `items` `type`/`enum` checks; extra keys remain permitted.
 - `validate_trace(trace)` — every call has exactly one matching result id; every result
-  references a real call; calls reference declared tools; trace ends on assistant text.
+  references a real call; calls reference declared tools; arguments pass `validate_arguments`; trace ends on assistant text.
 
 ---
 
@@ -174,3 +174,34 @@ Concrete names are representatives, not an exhaustive API surface. Grouped by ar
   (`get_weather` is the *one* retained representative of this whole class.)
 - **BYO / runtime-specific**: maps/directions, vision/computer-use, specific SaaS
   (Jira/Slack/Notion), session/gateway meta-tools, OAuth/pagination/upload mechanics.
+
+---
+
+## Phase 2 — Trace Synthesizer & DataCall
+
+Implemented in `datacore/tools/synthesizer.py` and `datacall.py`:
+
+- **Interaction patterns (`PATTERNS`)**: `single`, `parallel`, `multi_hop`, `error_recovery`, and `no_tool` with configurable `DEFAULT_PATTERN_WEIGHTS`.
+- **Distractor & hop-partner selection (`select_tools_for_prompt`)**: mixes lexically relevant tools, designed `HOP_PAIRINGS` partners (for multi-step patterns), and unused distractors so fine-tuned models learn both *which* tool to invoke and *when* to ignore irrelevant ones. Importantly, `min_tools`/`max_tools` sets the per-entry **offered** `tools[]` menu size, *not* the number of tool calls (which is governed strictly by the pattern). Keep `min_tools >= 4` so multi-step patterns are never boxed into a tiny menu of irrelevant tools.
+- **Validation-in-the-loop retries (`TraceSynthesizer`)**: feeds `validate_trace()`, `check_pattern_conformance()`, and `check_trace_quality()` errors back to the LLM across retries (`max_attempts`).
+- **Dynamic toolset synthesis (`synthesize_toolset`)**: invents a cohesive, schema-validated domain toolset from corpus topics or sample prompts and saves `{dataset_name}-tools.json`.
+- **Standalone CLI/job tool (`datacall.py`)**: supports local/Hugging Face inputs (with multi-turn-safe `extract_first_turn()`), `builtin`/`custom`/`synthesize` toolset modes, checkpoint resume (including metrics state), dedup, optional decontamination, and eval split generation; refuses flat `alpaca`/`qa` output formats upfront.
+- **Webapp integration**: `GET /api/tools/catalog`, `POST /api/jobs/datacall`, format compatibility gating in the UI, and read-only `./tools.json` mount in `docker-compose.yml`.
+
+---
+
+## Phase 2.1 — Quality, Telemetry & Verification
+
+Implemented across `datacore/tools/metrics.py`, `datacore/tools/synthesizer.py`, `datacore/tools/verify.py`, `datacall.py`, `webapp.py`, `datacore/io/readme.py`, and `webapp/app.js`:
+
+- **Telemetry (`datacore/tools/metrics.py`)**:
+  - Thread-safe `ToolMetrics` tracks entry success/first-try pass rates, retry counts, failure reason buckets (`llm_error`, `schema_error`, `pattern_mismatch`, `quality_error`), overall and per-tool call `success_failure_ratio` (`valid:failed`), intentional `simulated_errors` (kept separate from validator failures), pattern distribution, and catalog coverage (`tools_used`, `tools_unused`, `distractor_ignore_rate`).
+  - `is_simulated_error_result()` detects genuine error/empty/non-zero-exit observations while avoiding false positives on plain mentions of timeout settings.
+  - Emits `TOOL_STATS <json>` on stdout (mirroring `TOKENS {prompt}/{completion}`), persisted to `metadata.json` (`tool_stats`), included in the cached `/api/jobs` summary, rendered as a **Tool-Calling Quality & Coverage** section in generated dataset cards (`README.md`), and surfaced as a summary badge on completed job cards in the UI.
+- **Trace quality hardening (`synthesizer.py`)**:
+  - Enforces genuine `error_recovery` conformance (step 1 contains an error/empty/failure result; a later step recovers with a non-error result).
+  - `check_trace_quality()` rejects duplicate parallel `(name, arguments)` calls, verbatim tool-output→`final_answer` echoes, and meta-leakage phrases (e.g. `"according to the reference answer"`, `"simulated tool output"`).
+  - Coverage-balanced selection (`usage_counts`) applies a bounded penalty toward underused tools without overriding genuine lexical matches, and rotates distractors by usage.
+- **Verification & evaluation harness (`datacore/tools/verify.py`)**:
+  - `python -m datacore.tools.verify check <dataset.json> [--tokenizer <hf_id>] [--output <report.json>]`: validates ChatML (enforcing dict `arguments` and non-empty `tools[]`) and ShareGPT entries, quality guards, `_pattern` conformance, and optional `apply_chat_template` dry-runs to catch silent template drops.
+  - `python -m datacore.tools.verify eval <eval.json> --base-url <url> --model <model> [--concurrency N] [--output <report.json>]`: replays held-out ChatML `_eval` splits against any OpenAI-compatible endpoint and reports call-vs-decline precision/recall/F1/accuracy, tool selection accuracy, argument schema validity, parallel-call accuracy, and per-tool breakdowns.

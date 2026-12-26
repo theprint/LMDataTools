@@ -16,14 +16,24 @@ Or via pytest: pytest tests/test_llm_client.py
 
 import json
 import os
-import re
 import sys
 import threading
 import time
+from types import SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from datacore.llm.client import run_concurrent, _extract_bare_value  # noqa: E402
+from datacore.llm.client import (  # noqa: E402
+    LLMAPIError,
+    LLMClient,
+    NO_THINK_EXTRA_BODY,
+    _TRANSPORT_RETRYABLE_ERRORS,
+    _build_timeout,
+    _extract_bare_value,
+    _extract_structured,
+    _is_retryable,
+    run_concurrent,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -76,10 +86,7 @@ def test_run_concurrent_actually_overlaps_in_time():
 
 
 # ---------------------------------------------------------------------------
-# call_structured's parsing chain (replicated here since the real chain is a
-# closure inside the method — this exercises the exact extraction logic in
-# the same order call_structured applies it: json.loads -> {...} regex ->
-# _extract_bare_value)
+# call_structured's parsing chain (_extract_structured)
 # ---------------------------------------------------------------------------
 
 _CONFIDENCE_SCHEMA = {
@@ -90,24 +97,7 @@ _CONFIDENCE_SCHEMA = {
 }
 
 
-def _extract(raw, schema):
-    if not raw:
-        return None
-    try:
-        parsed = json.loads(raw)
-        if isinstance(parsed, dict):
-            return parsed
-    except json.JSONDecodeError:
-        pass
-    match = re.search(r"\{.*\}", raw, re.DOTALL)
-    if match:
-        try:
-            parsed = json.loads(match.group(0))
-            if isinstance(parsed, dict):
-                return parsed
-        except json.JSONDecodeError:
-            pass
-    return _extract_bare_value(raw, schema)
+_extract = _extract_structured
 
 
 def test_extract_well_formed_json():
@@ -169,6 +159,137 @@ def test_extract_bare_value_refuses_multi_field_schema():
         "required": ["score", "reason"],
     }
     assert _extract_bare_value("0.9", schema) is None
+
+
+# ---------------------------------------------------------------------------
+# Reasoning-model quirks & DataQA calculate_confidence
+# ---------------------------------------------------------------------------
+
+def test_extract_strips_completed_think_block_before_json():
+    raw = '<think>Scale is 0.0 to 1.0. Very clear answer.</think>\n{"confidence": 0.87}'
+    assert _extract_structured(raw, _CONFIDENCE_SCHEMA) == {"confidence": 0.87}
+
+
+def test_extract_strips_think_block_with_braces_before_json():
+    raw = '<think>Checking schema {"foo": 1} and code {x: 0.0}</think>\n{"confidence": 0.91}'
+    assert _extract_structured(raw, _CONFIDENCE_SCHEMA) == {"confidence": 0.91}
+
+
+def test_extract_strips_think_block_before_bare_number():
+    raw = "<think>Scale is 0.0 to 1.0, looks solid.</think>\n0.84"
+    assert _extract_structured(raw, _CONFIDENCE_SCHEMA) == {"confidence": 0.84}
+
+
+def test_extract_discards_unclosed_think_block():
+    raw = "<think>Rate on a scale of 0.0 to 1.0. Considering accuracy..."
+    assert _extract_structured(raw, _CONFIDENCE_SCHEMA) is None
+
+
+def test_extract_handles_multiple_brace_snippets():
+    raw = 'For context {"note": "ok"} -> final {"confidence": 0.79}'
+    assert _extract_structured(raw, _CONFIDENCE_SCHEMA) == {"confidence": 0.79}
+
+
+def test_call_structured_does_not_leak_reasoning_content():
+    client = LLMClient(api_key="test", max_retries=0)
+
+    def fake_create(**kwargs):
+        msg = SimpleNamespace(content="", reasoning_content="Scale 0.0 to 1.0, thinking...")
+        choice = SimpleNamespace(message=msg)
+        return SimpleNamespace(choices=[choice], model="mock-reasoner", usage=None)
+
+    client.client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=fake_create))
+    )
+
+    try:
+        client.call_structured("Rate this", _CONFIDENCE_SCHEMA, max_tokens=4096)
+        raise AssertionError("Expected LLMAPIError when content is empty and only reasoning_content exists")
+    except LLMAPIError:
+        pass
+
+
+def test_call_structured_retries_without_extra_body_on_rejection():
+    client = LLMClient(api_key="test", max_retries=0)
+    calls = []
+
+    def fake_create(**kwargs):
+        calls.append(kwargs)
+        if kwargs.get("extra_body") is not None:
+            raise ValueError("400 Bad Request: unknown field chat_template_kwargs")
+        msg = SimpleNamespace(content='{"confidence": 0.88}', reasoning_content=None)
+        choice = SimpleNamespace(message=msg)
+        return SimpleNamespace(choices=[choice], model="mock-strict", usage=None)
+
+    client.client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=fake_create))
+    )
+
+    result = client.call_structured(
+        "Rate this",
+        _CONFIDENCE_SCHEMA,
+        max_tokens=4096,
+        extra_body=NO_THINK_EXTRA_BODY,
+    )
+    assert result == {"confidence": 0.88}
+    assert len(calls) == 3
+    assert calls[2].get("extra_body") is None
+    assert "response_format" not in calls[2]
+
+
+def test_dataqa_calculate_confidence_retries_clamps_and_flags_failure():
+    import dataqa
+
+    seen_kwargs = []
+
+    class StubClient:
+        def __init__(self, outcomes):
+            self._outcomes = list(outcomes)
+
+        def call_structured(self, **kwargs):
+            seen_kwargs.append(kwargs)
+            outcome = self._outcomes.pop(0)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+    # Retries once, passes NO_THINK_EXTRA_BODY and generous max_tokens, clamps >1.0
+    stub = StubClient([LLMAPIError("empty"), {"confidence": 1.4}])
+    score = dataqa.calculate_confidence(stub, "Q?", "A.")
+    assert score == 1.0
+    assert len(seen_kwargs) == 2
+    assert seen_kwargs[0]["extra_body"] == NO_THINK_EXTRA_BODY
+    assert seen_kwargs[0]["max_tokens"] >= 2048
+
+    # Returns -1.0 after 3 consecutive failures
+    failing = StubClient([LLMAPIError("1"), LLMAPIError("2"), LLMAPIError("3")])
+    assert dataqa.calculate_confidence(failing, "Q?", "A.") == -1.0
+
+    # Non-finite score fails and retries
+    non_finite = StubClient([{"confidence": float("nan")}, {"confidence": 0.72}])
+    assert dataqa.calculate_confidence(non_finite, "Q?", "A.") == 0.72
+
+
+# ---------------------------------------------------------------------------
+# Timeout construction & retryable transport errors (httpx / httpx2)
+# ---------------------------------------------------------------------------
+
+def test_build_timeout_accepted_by_llm_client():
+    timeout = _build_timeout(60.0, connect=5.0)
+    assert timeout is not None
+    client = LLMClient(api_key="test", timeout=60.0)
+    assert client.client.timeout is not None
+
+
+def test_is_retryable_handles_transport_errors_and_messages():
+    assert len(_TRANSPORT_RETRYABLE_ERRORS) > 0
+    for exc_cls in _TRANSPORT_RETRYABLE_ERRORS:
+        exc = exc_cls("boom")
+        assert _is_retryable(exc) is True, f"Expected {exc_cls} to be retryable"
+
+    assert _is_retryable(RuntimeError("Request timed out waiting for server")) is True
+    assert _is_retryable(RuntimeError("connection reset by peer")) is True
+    assert _is_retryable(ValueError("bad input")) is False
 
 
 if __name__ == "__main__":

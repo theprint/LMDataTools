@@ -7,8 +7,8 @@ import time
 import random
 import threading
 import concurrent.futures as _cf
+import openai as _openai
 from openai import OpenAI, APITimeoutError, APIConnectionError
-import httpx
 from datacore.config.settings import config
 from typing import Optional, Dict, Any, Union, Callable, List, TypeVar
 
@@ -16,11 +16,48 @@ from typing import Optional, Dict, Any, Union, Callable, List, TypeVar
 # Errors that are worth retrying (transient / recoverable)
 _RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 
+# Transport-layer timeout/connection exceptions from whichever HTTP client
+# library is installed (httpx2 in openai>=3, httpx in openai<3).
+_TRANSPORT_RETRYABLE_ERRORS: tuple = ()
+for _http_mod_name in ("httpx2", "httpx"):
+    try:
+        _http_mod = __import__(_http_mod_name)
+        _TRANSPORT_RETRYABLE_ERRORS += (
+            _http_mod.TimeoutException,
+            _http_mod.ConnectError,
+            _http_mod.RemoteProtocolError,
+        )
+    except ImportError:
+        pass
+
+
+def _build_timeout(timeout: float, connect: float = 10.0) -> Any:
+    """Return a granular Timeout matching the installed openai SDK's HTTP library."""
+    sdk_timeout_cls = getattr(_openai, "Timeout", None)
+    if sdk_timeout_cls is not None:
+        return sdk_timeout_cls(timeout, connect=connect)
+    for mod_name in ("httpx2", "httpx"):
+        try:
+            mod = __import__(mod_name)
+            return mod.Timeout(timeout, connect=connect)
+        except ImportError:
+            continue
+    return timeout
+
 # Default number of in-flight LLM requests for run_concurrent() when a tool
 # doesn't specify its own LLM_CONCURRENCY config value. Kept conservative —
 # high enough to meaningfully use continuous-batching local servers (vLLM/
 # SGLang) without immediately exhausting a hosted API's rate limit.
 DEFAULT_LLM_CONCURRENCY = int(os.getenv("LLM_CONCURRENCY", "8"))
+
+# Extra body flags to suppress chain-of-thought on hybrid reasoning models
+# (Qwen3/4, Gemma 4, DeepSeek, etc.) for short deterministic tasks like scoring.
+# Covers both top-level `enable_thinking` (LM Studio / some routers) and
+# `chat_template_kwargs.enable_thinking` (llama.cpp llama-server, vLLM, SGLang).
+NO_THINK_EXTRA_BODY: Dict[str, Any] = {
+    "enable_thinking": False,
+    "chat_template_kwargs": {"enable_thinking": False},
+}
 
 T = TypeVar("T")
 R = TypeVar("R")
@@ -71,14 +108,59 @@ def _extract_bare_value(raw: str, schema: Dict[str, Any]) -> Optional[Dict[str, 
     return None
 
 
+def _extract_structured(raw: str, schema: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Extract a JSON object matching *schema* from a raw LLM response.
+
+    Strips completed ``<think>...</think>`` blocks and discards everything from
+    an unclosed ``<think>`` tag onward so truncated reasoning prose never leaks
+    stray numbers into the fallback parser.
+    """
+    if not raw:
+        return None
+    cleaned = re.sub(r"<think>[\s\S]*?</think>", "", raw).strip()
+    if "<think>" in cleaned:
+        cleaned = cleaned.split("<think>", 1)[0].strip()
+    if not cleaned:
+        return None
+
+    # json.loads succeeds on a bare "0.95" or "true" too — those are valid
+    # JSON *values*, just not the object the schema promises. Only accept
+    # a dict here; anything else falls through to the bare-value fallback.
+    try:
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+
+    match = re.search(r"\{.*\}", cleaned, re.DOTALL)
+    if match:
+        try:
+            parsed = json.loads(match.group(0))
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+
+    for snippet in reversed(re.findall(r"\{[^{}]*\}", cleaned)):
+        try:
+            parsed = json.loads(snippet)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            continue
+
+    return _extract_bare_value(cleaned, schema)
+
+
 def _is_retryable(exc: Exception) -> bool:
     """Return True for transient errors that should trigger a retry."""
     msg = str(exc).lower()
     # OpenAI SDK timeout / connection errors (raised when httpx times out under the hood)
     if isinstance(exc, (APITimeoutError, APIConnectionError)):
         return True
-    # httpx timeouts (in case they leak through directly)
-    if isinstance(exc, (httpx.TimeoutException, httpx.ConnectError, httpx.RemoteProtocolError)):
+    # Transport-layer timeouts (httpx2 / httpx, in case they leak through directly)
+    if _TRANSPORT_RETRYABLE_ERRORS and isinstance(exc, _TRANSPORT_RETRYABLE_ERRORS):
         return True
     # OpenAI API errors carry a status_code attribute
     status = getattr(exc, "status_code", None)
@@ -147,7 +229,7 @@ class LLMClient:
         self.client = OpenAI(
             base_url=self.base_url,
             api_key=self.api_key,
-            timeout=httpx.Timeout(timeout, connect=10.0),
+            timeout=_build_timeout(timeout, connect=10.0),
         )
 
         if self.api_key and len(self.api_key) >= 12:
@@ -174,6 +256,7 @@ class LLMClient:
         stream: bool = False,
         extra_body: Optional[Dict[str, Any]] = None,
         response_format: Optional[Dict[str, Any]] = None,
+        allow_reasoning_fallback: bool = True,
     ) -> Union[str, Dict[str, Any]]:
         """Make an LLM call with automatic retry on transient errors.
 
@@ -243,7 +326,9 @@ class LLMClient:
                         return result
                     return result["response"]
                 else:
-                    result = self._call_blocking(kwargs, model)
+                    result = self._call_blocking(
+                        kwargs, model, allow_reasoning_fallback=allow_reasoning_fallback
+                    )
                     if return_dict:
                         return result
                     return result["response"]
@@ -317,29 +402,8 @@ class LLMClient:
             "json_schema": {"name": schema_name, "schema": schema, "strict": True},
         }
 
-        def _extract(raw: str) -> Optional[Dict[str, Any]]:
-            if not raw:
-                return None
-            # json.loads succeeds on a bare "0.95" or "true" too — those are valid
-            # JSON *values*, just not the object the schema promises. Only accept
-            # a dict here; anything else falls through to the bare-value fallback.
-            try:
-                parsed = json.loads(raw)
-                if isinstance(parsed, dict):
-                    return parsed
-            except json.JSONDecodeError:
-                pass
-            match = re.search(r"\{.*\}", raw, re.DOTALL)
-            if match:
-                try:
-                    parsed = json.loads(match.group(0))
-                    if isinstance(parsed, dict):
-                        return parsed
-                except json.JSONDecodeError:
-                    pass
-            return _extract_bare_value(raw, schema)
-
         raw = None
+        raw2 = None
         try:
             raw = self.call(
                 prompt=full_prompt,
@@ -348,8 +412,9 @@ class LLMClient:
                 max_tokens=max_tokens,
                 extra_body=extra_body,
                 response_format=response_format,
+                allow_reasoning_fallback=False,
             )
-            result = _extract(raw)
+            result = _extract_structured(raw, schema)
             if result is not None:
                 return result
         except Exception as exc:
@@ -358,19 +423,43 @@ class LLMClient:
                 f"falling back to unstructured call."
             )
 
-        raw2 = self.call(
-            prompt=full_prompt,
-            system_prompt=system_prompt,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            extra_body=extra_body,
-        )
-        result = _extract(raw2)
-        if result is not None:
-            return result
+        attempt2_failed = False
+        try:
+            raw2 = self.call(
+                prompt=full_prompt,
+                system_prompt=system_prompt,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                extra_body=extra_body,
+                allow_reasoning_fallback=False,
+            )
+            result = _extract_structured(raw2, schema)
+            if result is not None:
+                return result
+        except Exception as exc:
+            attempt2_failed = True
+            if extra_body is None:
+                raise
+            print(
+                f"  [LLM] Unstructured call with extra_body failed "
+                f"({type(exc).__name__}: {str(exc)[:100]}); retrying without extra_body."
+            )
+
+        if attempt2_failed and extra_body is not None:
+            raw2 = self.call(
+                prompt=full_prompt,
+                system_prompt=system_prompt,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                extra_body=None,
+                allow_reasoning_fallback=False,
+            )
+            result = _extract_structured(raw2, schema)
+            if result is not None:
+                return result
 
         raise LLMAPIError(
-            f"Could not extract valid JSON from response: {(raw or raw2 or '')[:200]!r}"
+            f"Could not extract valid JSON from response: {(raw2 or raw or '')[:200]!r}"
         )
 
     def get_usage_stats(self) -> Dict[str, int]:
@@ -401,7 +490,12 @@ class LLMClient:
     # Private helpers
     # ------------------------------------------------------------------
 
-    def _call_blocking(self, kwargs: dict, model: Optional[str]) -> dict:
+    def _call_blocking(
+        self,
+        kwargs: dict,
+        model: Optional[str],
+        allow_reasoning_fallback: bool = True,
+    ) -> dict:
         """Execute a single non-streaming API call and update usage counters."""
         completion_obj = self.client.chat.completions.create(**kwargs)
         if completion_obj is None or not completion_obj.choices:
@@ -428,7 +522,7 @@ class LLMClient:
 
         # Thinking models (Qwen3, DeepSeek-R1) may return empty content with the
         # actual response inside reasoning_content when content is exhausted.
-        if not content:
+        if not content and allow_reasoning_fallback:
             content = (getattr(msg, "reasoning_content", None) or "").strip("\n")
 
         model_name = completion_obj.model

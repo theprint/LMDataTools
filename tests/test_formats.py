@@ -26,6 +26,8 @@ from datacore.io.formats import (  # noqa: E402
     apply_output_format,
     extract_first_turn,
     detect_format,
+    is_tool_bearing,
+    has_tool_calls,
 )
 
 
@@ -199,6 +201,57 @@ def test_extract_first_turn_missing_pair_returns_none():
     assert user == "Q" and assistant is None
 
 
+def test_extract_first_turn_multiturn_sharegpt_stops_at_second_human():
+    entry = {
+        "conversations": [
+            {"from": "human", "value": "Q1"},
+            {"from": "gpt", "value": "A1"},
+            {"from": "human", "value": "Q2"},
+            {"from": "gpt", "value": "A2"},
+            {"from": "human", "value": "Q3"},
+            {"from": "gpt", "value": "A3"},
+        ]
+    }
+    assert extract_first_turn(entry) == ("Q1", "A1")
+
+    tool_entry = {
+        "conversations": [
+            {"from": "human", "value": "Q1"},
+            {"from": "gpt", "value": "Let me look that up."},
+            {"from": "function_call", "value": '{"name": "kb_search", "arguments": {"query": "x"}}'},
+            {"from": "observation", "value": "hit"},
+            {"from": "gpt", "value": "A1"},
+            {"from": "human", "value": "Q2"},
+            {"from": "gpt", "value": "A2"},
+        ]
+    }
+    assert extract_first_turn(tool_entry) == ("Q1", "A1")
+
+
+def test_extract_first_turn_multiturn_chatml_stops_at_second_user():
+    entry = {
+        "messages": [
+            {"role": "user", "content": "Q1"},
+            {"role": "assistant", "content": "A1"},
+            {"role": "user", "content": "Q2"},
+            {"role": "assistant", "content": "A2"},
+        ]
+    }
+    assert extract_first_turn(entry) == ("Q1", "A1")
+
+    tool_entry = {
+        "messages": [
+            {"role": "user", "content": "Q1"},
+            {"role": "assistant", "content": "Thinking...", "tool_calls": [{"id": "c1"}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "hit"},
+            {"role": "assistant", "content": "A1"},
+            {"role": "user", "content": "Q2"},
+            {"role": "assistant", "content": "A2"},
+        ]
+    }
+    assert extract_first_turn(tool_entry) == ("Q1", "A1")
+
+
 # ---------------------------------------------------------------------------
 # detect_format
 # ---------------------------------------------------------------------------
@@ -225,6 +278,86 @@ def test_detect_format_unknown():
 
 def test_detect_format_empty_data():
     assert detect_format([]) == "unknown"
+
+
+# ---------------------------------------------------------------------------
+# Tool-calling trace support
+# ---------------------------------------------------------------------------
+
+def _make_sample_trace():
+    from datacore.tools import Trace, get_tool
+    tools = [get_tool("web_search")]
+    messages = [
+        {"role": "user", "content": "What is new in Python?"},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "c1", "name": "web_search", "arguments": {"query": "Python release notes"}}
+        ]},
+        {"role": "tool", "tool_call_id": "c1", "name": "web_search", "content": "Python 3.13 released."},
+        {"role": "assistant", "content": "Python 3.13 was released."},
+    ]
+    return Trace(messages=messages, tools=tools, metadata={"_tool": "datacall", "_version": "2.0"})
+
+
+def test_is_tool_bearing_and_has_tool_calls():
+    trace = _make_sample_trace()
+    assert is_tool_bearing({"_trace": trace}) is True
+    assert is_tool_bearing({"question": "Q", "answer": "A"}) is False
+    chatml_entry = {"messages": [
+        {"role": "user", "content": "Hi"},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "1"}]},
+    ]}
+    assert is_tool_bearing(chatml_entry) is True
+    sg_entry = {"conversations": [
+        {"from": "human", "value": "Hi"},
+        {"from": "function_call", "value": "{}"},
+    ]}
+    assert is_tool_bearing(sg_entry) is True
+    assert has_tool_calls([{"question": "Q", "answer": "A"}, chatml_entry]) is True
+    assert has_tool_calls([{"question": "Q", "answer": "A"}]) is False
+
+
+def test_apply_output_format_refuses_tool_traces_for_alpaca_and_qa():
+    trace = _make_sample_trace()
+    for bad_fmt in ("alpaca", "qa"):
+        try:
+            apply_output_format([{"_trace": trace}], bad_fmt)
+            raise AssertionError(f"Expected ValueError for format '{bad_fmt}'")
+        except ValueError:
+            pass
+
+    chatml_out, suffix = apply_output_format([{"_trace": trace, "_extra": 1}], "chatml")
+    assert suffix == "chatml"
+    assert "messages" in chatml_out[0] and "tools" in chatml_out[0]
+    assert chatml_out[0]["_extra"] == 1
+    assert "_trace" not in chatml_out[0]
+
+    sg_out, suffix = apply_output_format([{"_trace": trace}], "sharegpt")
+    assert suffix == "sharegpt"
+    assert "conversations" in sg_out[0] and "tools" in sg_out[0]
+    assert any(t["from"] == "function_call" for t in sg_out[0]["conversations"])
+
+
+def test_tool_bearing_passthrough_and_extract_first_turn():
+    trace = _make_sample_trace()
+    chatml_out, _ = apply_output_format([{"_trace": trace}], "chatml")
+    assert detect_format(chatml_out) == "chatml"
+    # Passing already-serialized tool-bearing chatml back through preserves tools & messages
+    chatml_again = to_chatml(chatml_out)
+    assert chatml_again[0]["tools"] == chatml_out[0]["tools"]
+    assert len(chatml_again[0]["messages"]) == 4
+
+    q, a = extract_first_turn(chatml_out[0])
+    assert q == "What is new in Python?"
+    assert a == "Python 3.13 was released."
+
+    # ShareGPT with function_call / observation turns
+    sg_out, _ = apply_output_format([{"_trace": trace}], "sharegpt")
+    sg_q, sg_a = extract_first_turn(sg_out[0])
+    assert sg_q == "What is new in Python?"
+    assert sg_a == "Python 3.13 was released."
+
+    # ChatML whose first message lacks 'content' (tool_calls only) still detects as chatml
+    assert detect_format([{"messages": [{"role": "assistant", "tool_calls": []}]}]) == "chatml"
 
 
 if __name__ == "__main__":

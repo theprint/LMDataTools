@@ -116,6 +116,63 @@ def test_retention_preview_matches_compute_deletions():
         assert entries[0][0] == "20260103_000000"  # newest first
 
 
+def test_list_jobs_omits_config_caches_and_evicts_deleted():
+    with _RetentionTestContext() as jobs_dir:
+        # Write two jobs with bulky config payloads
+        for i, status in ((1, "completed"), (2, "running")):
+            job_id = f"2026010{i}_000000"
+            job_dir = os.path.join(jobs_dir, job_id)
+            os.makedirs(job_dir, exist_ok=True)
+            with open(os.path.join(job_dir, "metadata.json"), "w") as f:
+                json.dump(
+                    {
+                        "job_id": job_id,
+                        "status": status,
+                        "created_at": job_id,
+                        "config": {"huge_field": "x" * 1024},
+                    },
+                    f,
+                )
+
+        res = webapp.list_jobs()
+        assert [j["job_id"] for j in res["jobs"]] == ["20260102_000000", "20260101_000000"]
+        assert all("config" not in j for j in res["jobs"])
+
+        # Externally deleted job directory should disappear on the next call
+        shutil.rmtree(os.path.join(jobs_dir, "20260101_000000"))
+        res2 = webapp.list_jobs()
+        assert [j["job_id"] for j in res2["jobs"]] == ["20260102_000000"]
+
+
+def test_job_mutations_keep_summary_cache_in_sync():
+    import asyncio
+
+    with _RetentionTestContext() as jobs_dir:
+        webapp.create_job_workspace(
+            "20260201_000000", "dataqa", "test-ds", {"sources": ["a.md"]}
+        )
+        res = webapp.list_jobs()
+        assert len(res["jobs"]) == 1
+        assert res["jobs"][0]["status"] == "starting"
+        assert "config" not in res["jobs"][0]
+
+        webapp.update_job_status("20260201_000000", "completed", 100)
+        res2 = webapp.list_jobs()
+        assert res2["jobs"][0]["status"] == "completed"
+        assert res2["jobs"][0]["progress"] == 100
+
+        asyncio.run(webapp.delete_job("20260201_000000"))
+        assert webapp.list_jobs()["jobs"] == []
+        assert not os.path.exists(os.path.join(jobs_dir, "20260201_000000"))
+
+
+def test_blocking_endpoints_are_sync_threadpool_handlers():
+    import inspect
+
+    assert not inspect.iscoroutinefunction(webapp.list_jobs)
+    assert not inspect.iscoroutinefunction(webapp.get_llm_models)
+
+
 if __name__ == "__main__":
     import inspect
     failures = 0

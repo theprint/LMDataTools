@@ -160,6 +160,28 @@ def validate_arguments(arguments: Dict[str, Any], tool: ToolDefinition) -> List[
                 f"{tool.name}: argument '{key}' expected {json_type}, "
                 f"got {type(value).__name__}"
             )
+            continue
+        enum_values = spec.get("enum")
+        if isinstance(enum_values, list) and value not in enum_values:
+            errors.append(
+                f"{tool.name}: argument '{key}' value {value!r} "
+                f"not in allowed enum {enum_values}"
+            )
+        items_spec = spec.get("items")
+        if json_type == "array" and isinstance(value, list) and isinstance(items_spec, dict):
+            item_type = items_spec.get("type")
+            item_enum = items_spec.get("enum")
+            for idx, elem in enumerate(value):
+                if item_type and not _type_ok(elem, item_type):
+                    errors.append(
+                        f"{tool.name}: argument '{key}[{idx}]' expected {item_type}, "
+                        f"got {type(elem).__name__}"
+                    )
+                elif isinstance(item_enum, list) and elem not in item_enum:
+                    errors.append(
+                        f"{tool.name}: argument '{key}[{idx}]' value {elem!r} "
+                        f"not in allowed enum {item_enum}"
+                    )
     return errors
 
 

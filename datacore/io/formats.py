@@ -34,6 +34,30 @@ def to_alpaca(data: List[Dict[str, Any]],
     return alpaca_data
 
 
+def is_tool_bearing(entry: Dict[str, Any]) -> bool:
+    """Return True if *entry* carries tool-calling trace data."""
+    if not isinstance(entry, dict):
+        return False
+    if "_trace" in entry or entry.get("tools"):
+        return True
+    messages = entry.get("messages")
+    if isinstance(messages, list):
+        for msg in messages:
+            if isinstance(msg, dict) and (msg.get("tool_calls") or msg.get("role") == "tool"):
+                return True
+    conversations = entry.get("conversations")
+    if isinstance(conversations, list):
+        for turn in conversations:
+            if isinstance(turn, dict) and turn.get("from") in ("function_call", "observation"):
+                return True
+    return False
+
+
+def has_tool_calls(data: List[Dict[str, Any]]) -> bool:
+    """Quick sample check for whether a dataset contains tool-calling traces."""
+    return any(is_tool_bearing(entry) for entry in data[:20])
+
+
 def to_sharegpt(data: List[Dict[str, Any]],
                 instruction_key: str = "question",
                 output_key: str = "answer",
@@ -59,12 +83,35 @@ def to_sharegpt(data: List[Dict[str, Any]],
     """
     sharegpt_data = []
     for entry in data:
+        # Canonical Trace object path
+        if "_trace" in entry:
+            from datacore.tools.schema import to_sharegpt_entry
+            conversation = to_sharegpt_entry(entry["_trace"])
+            for k, v in entry.items():
+                if k.startswith("_") and k != "_trace":
+                    conversation[k] = v
+            sharegpt_data.append(conversation)
+            continue
+
+        # Already-serialized tool-bearing ShareGPT entry: pass through intact
+        if is_tool_bearing(entry) and isinstance(entry.get("conversations"), list):
+            conversation = {"conversations": list(entry["conversations"])}
+            if "tools" in entry:
+                conversation["tools"] = entry["tools"]
+            for k, v in entry.items():
+                if k.startswith("_"):
+                    conversation[k] = v
+            sharegpt_data.append(conversation)
+            continue
+
         # Fast path: full multi-turn conversation preserved from a conversation-type source.
         # Use it directly so system prompts and all turns are retained as-is.
         if "_conversations" in entry:
             conversation = {"conversations": list(entry["_conversations"])}
+            if "_tools" in entry:
+                conversation["tools"] = entry["_tools"]
             for k, v in entry.items():
-                if k.startswith("_") and k != "_conversations":
+                if k.startswith("_") and k not in ("_conversations", "_tools"):
                     conversation[k] = v
             sharegpt_data.append(conversation)
             continue
@@ -141,6 +188,27 @@ def to_chatml(data: List[Dict[str, Any]],
     """
     chatml_data = []
     for entry in data:
+        # Canonical Trace object path
+        if "_trace" in entry:
+            from datacore.tools.schema import to_chatml_entry
+            record = to_chatml_entry(entry["_trace"])
+            for k, v in entry.items():
+                if k.startswith("_") and k != "_trace":
+                    record[k] = v
+            chatml_data.append(record)
+            continue
+
+        # Already-serialized tool-bearing ChatML entry: pass through intact
+        if is_tool_bearing(entry) and isinstance(entry.get("messages"), list):
+            record = {"messages": list(entry["messages"])}
+            if "tools" in entry:
+                record["tools"] = entry["tools"]
+            for k, v in entry.items():
+                if k.startswith("_"):
+                    record[k] = v
+            chatml_data.append(record)
+            continue
+
         # Fast path: full multi-turn conversation from a conversation-type source.
         if "_conversations" in entry:
             messages = []
@@ -149,8 +217,10 @@ def to_chatml(data: List[Dict[str, Any]],
                 role = role_map.get(turn.get("from", ""), turn.get("from", ""))
                 messages.append({"role": role, "content": turn.get("value", "")})
             record = {"messages": messages}
+            if "_tools" in entry:
+                record["tools"] = entry["_tools"]
             for k, v in entry.items():
-                if k.startswith("_") and k != "_conversations":
+                if k.startswith("_") and k not in ("_conversations", "_tools"):
                     record[k] = v
             chatml_data.append(record)
             continue
@@ -188,6 +258,11 @@ def apply_output_format(
     lowercase format name suitable for use in filenames.
     Falls back to Alpaca for any unrecognised format value.
     """
+    if any(is_tool_bearing(e) for e in data) and output_format not in ("chatml", "sharegpt"):
+        raise ValueError(
+            f"Tool-calling traces require 'chatml' or 'sharegpt' output format (got '{output_format}')."
+        )
+
     if output_format == "sharegpt":
         return (
             to_sharegpt(data, instruction_key=instruction_key, output_key=output_key, input_key=input_key),
@@ -234,15 +309,77 @@ def extract_first_turn(entry: Dict[str, Any]) -> tuple:
     """
     if "conversations" in entry:
         turns = entry["conversations"]
-        human = next((t for t in turns if t.get("from") in ("human", "user")), None)
-        gpt   = next((t for t in turns if t.get("from") in ("gpt", "assistant")), None)
-        return (human["value"] if human else None), (gpt["value"] if gpt else None)
+        first_human_idx = next(
+            (i for i, t in enumerate(turns) if t.get("from") in ("human", "user")),
+            None,
+        )
+        if first_human_idx is None:
+            gpt_turns = [
+                t for t in turns
+                if t.get("from") in ("gpt", "assistant") and (t.get("value") or "").strip()
+            ]
+            return None, (gpt_turns[0]["value"] if gpt_turns else None)
+
+        human = turns[first_human_idx]
+        # Stop at the second human/user turn so multi-turn conversations pair
+        # Turn 1's question with Turn 1's final assistant reply (not Turn N's).
+        gpt_turns = []
+        for t in turns[first_human_idx + 1:]:
+            role = t.get("from")
+            if role in ("human", "user"):
+                break
+            if role in ("gpt", "assistant") and (t.get("value") or "").strip():
+                gpt_turns.append(t)
+        gpt = gpt_turns[-1] if gpt_turns else None
+        return human["value"], (gpt["value"] if gpt else None)
 
     if "messages" in entry:
-        msgs     = entry["messages"]
-        user_msg = next((m for m in msgs if m.get("role") == "user"), None)
-        asst_msg = next((m for m in msgs if m.get("role") == "assistant"), None)
-        return (user_msg["content"] if user_msg else None), (asst_msg["content"] if asst_msg else None)
+        msgs = entry["messages"]
+        first_user_idx = next(
+            (i for i, m in enumerate(msgs) if m.get("role") == "user"),
+            None,
+        )
+        if first_user_idx is None:
+            final_asst = [
+                m for m in msgs
+                if m.get("role") == "assistant"
+                and not m.get("tool_calls")
+                and (m.get("content") or "").strip()
+            ]
+            if final_asst:
+                asst_msg = final_asst[-1]
+            else:
+                any_asst = [
+                    m for m in msgs
+                    if m.get("role") == "assistant" and (m.get("content") or "").strip()
+                ]
+                asst_msg = any_asst[-1] if any_asst else None
+            return None, (asst_msg["content"] if asst_msg else None)
+
+        user_msg = msgs[first_user_idx]
+        # Stop at the second user turn so multi-turn conversations pair Turn 1's
+        # question with Turn 1's final assistant reply (not Turn N's).
+        turn_msgs = []
+        for m in msgs[first_user_idx + 1:]:
+            if m.get("role") == "user":
+                break
+            turn_msgs.append(m)
+
+        final_asst = [
+            m for m in turn_msgs
+            if m.get("role") == "assistant"
+            and not m.get("tool_calls")
+            and (m.get("content") or "").strip()
+        ]
+        if final_asst:
+            asst_msg = final_asst[-1]
+        else:
+            any_asst = [
+                m for m in turn_msgs
+                if m.get("role") == "assistant" and (m.get("content") or "").strip()
+            ]
+            asst_msg = any_asst[-1] if any_asst else None
+        return user_msg["content"], (asst_msg["content"] if asst_msg else None)
 
     user      = entry.get("instruction") or entry.get("question")
     assistant = entry.get("output") or entry.get("answer")
@@ -272,7 +409,9 @@ def detect_format(data: List[Dict[str, Any]]) -> str:
     # Check for ChatML format (OpenAI messages schema)
     if "messages" in first_entry and isinstance(first_entry["messages"], list):
         msgs = first_entry["messages"]
-        if msgs and "role" in msgs[0] and "content" in msgs[0]:
+        if msgs and isinstance(msgs[0], dict) and "role" in msgs[0] and (
+            "content" in msgs[0] or "tool_calls" in msgs[0]
+        ):
             return "chatml"
 
     # Check for Q&A format

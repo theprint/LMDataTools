@@ -29,6 +29,7 @@ TOOL_DISPLAY_NAMES: dict[str, str] = {
     "datamix":     "DataMix",
     "reformat":    "Reformat",
     "datadoubler": "DataDoubler",
+    "datacall":    "DataCall",
 }
 
 TOOL_DESCRIPTIONS: dict[str, str] = {
@@ -39,8 +40,9 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
     "datathink":   "Enhances datasets with chain-of-thought reasoning steps.",
     "dataqa":      "Generates Q&A datasets from web content or local files.",
     "datamix":     "Samples and combines datasets from Hugging Face.",
-    "reformat":    "Converts datasets between Alpaca, ShareGPT, and Q&A formats.",
+    "reformat":    "Converts datasets between Alpaca, ShareGPT, ChatML, and Q&A formats.",
     "datadoubler": "Expands datasets by generating rephrased question variants with fresh answers.",
+    "datacall":    "Injects validated tool-calling traces (single, parallel, multi-hop, error recovery, no-tool) into datasets.",
 }
 
 TOOL_TASK_CATEGORIES: dict[str, list[str]] = {
@@ -53,6 +55,7 @@ TOOL_TASK_CATEGORIES: dict[str, list[str]] = {
     "datamix":     ["text-generation"],
     "reformat":    ["text-generation"],
     "datadoubler": ["question-answering", "text-generation"],
+    "datacall":    ["conversational", "text-generation"],
 }
 
 TOOL_EXTRA_TAGS: dict[str, list[str]] = {
@@ -65,6 +68,7 @@ TOOL_EXTRA_TAGS: dict[str, list[str]] = {
     "datamix":     ["mixed"],
     "reformat":    [],
     "datadoubler": ["augmented", "question-variants"],
+    "datacall":    ["tool-calling", "function-calling", "agents"],
 }
 
 TOOL_FIELD_DESCRIPTIONS: dict[str, dict[str, str]] = {
@@ -104,6 +108,15 @@ TOOL_FIELD_DESCRIPTIONS: dict[str, dict[str, str]] = {
         "question": "Original or LLM-rephrased question variant",
         "answer":   "Answer (original, or freshly generated for a variant)",
         "_source":  "Provenance: 'original' or 'variant_run_N'",
+    },
+    "datacall": {
+        "messages":      "ChatML conversation including assistant tool_calls and role:'tool' results",
+        "conversations": "ShareGPT conversation with flattened function_call / observation turns",
+        "tools":         "Per-entry OpenAI-style JSON-schema tool catalog available to the assistant",
+        "_tool":         "Source tool identifier ('datacall')",
+        "_version":      "Tool schema version",
+        "_pattern":      "Trace interaction pattern (single, parallel, multi_hop, error_recovery, no_tool)",
+        "_source_index": "Zero-based index of the original source entry",
     },
 }
 
@@ -363,6 +376,75 @@ def generate_standard_readme(
             desc = field_descs.get(key, "")
             body.append(f"| `{key}` | {desc} |")
         body.append("")
+
+    # Tool-Calling Quality & Coverage (emitted by DataCall runs)
+    tool_stats = metadata.get("tool_stats")
+    if isinstance(tool_stats, dict) and isinstance(tool_stats.get("entries"), dict):
+        entries_s = tool_stats["entries"]
+        calls_s = tool_stats.get("calls") or {}
+        cov_s = tool_stats.get("coverage") or {}
+        patterns_s = tool_stats.get("patterns") or {}
+        per_tool_s = tool_stats.get("per_tool") or {}
+
+        def _fmt_pct(val):
+            return f"{val * 100:.1f}%" if isinstance(val, (int, float)) else "n/a"
+
+        body += ["## Tool-Calling Quality & Coverage", ""]
+        body += [
+            "| Metric | Value |",
+            "|--------|-------|",
+            f"| **Entry success rate** | {entries_s.get('succeeded', 0)}/{entries_s.get('attempted', 0)} ({_fmt_pct(entries_s.get('success_rate'))}) |",
+            f"| **First-try pass rate** | {_fmt_pct(entries_s.get('first_try_pass_rate'))} |",
+            f"| **Total retries** | {entries_s.get('total_retries', 0)} |",
+            f"| **Tool call valid:failed ratio** | `{calls_s.get('success_failure_ratio', '0:0')}` ({_fmt_pct(calls_s.get('success_rate'))}) |",
+            f"| **Catalog coverage** | {cov_s.get('tools_used', 0)}/{cov_s.get('catalog_size', 0)} tools used |",
+            f"| **Avg tools offered / entry** | {cov_s.get('avg_tools_offered', 0)} |",
+            f"| **Avg calls / trace** | {cov_s.get('avg_calls_per_trace', 0)} |",
+            f"| **Distractor ignore rate** | {_fmt_pct(cov_s.get('distractor_ignore_rate'))} |",
+        ]
+        unused = cov_s.get("tools_unused") or []
+        if unused:
+            body.append(f"| **Unused catalog tools** | {', '.join(f'`{t}`' for t in unused)} |")
+        body.append("")
+
+        failure_reasons = {
+            k: v for k, v in (entries_s.get("failure_reasons") or {}).items() if v
+        }
+        if failure_reasons:
+            reasons_str = ", ".join(f"`{k}`: {v}" for k, v in failure_reasons.items())
+            body += [f"**Retry / rejection reasons:** {reasons_str}", ""]
+
+        nonzero_patterns = {k: v for k, v in patterns_s.items() if v}
+        if nonzero_patterns:
+            total_pat = sum(nonzero_patterns.values())
+            body += [
+                "### Pattern Distribution",
+                "",
+                "| Pattern | Count | Share |",
+                "|---------|-------|-------|",
+            ]
+            for pat_name, pat_count in nonzero_patterns.items():
+                share = f"{(pat_count / total_pat) * 100:.1f}%" if total_pat else "0.0%"
+                body.append(f"| `{pat_name}` | {pat_count} | {share} |")
+            body.append("")
+
+        if per_tool_s:
+            body += [
+                "### Per-Tool Breakdown",
+                "",
+                "| Tool | Offered | Called | Valid:Failed | Success Rate | Simulated Errors |",
+                "|------|---------|--------|--------------|--------------|------------------|",
+            ]
+            for tname, tstats in per_tool_s.items():
+                if not isinstance(tstats, dict):
+                    continue
+                body.append(
+                    f"| `{tname}` | {tstats.get('offered', 0)} | {tstats.get('called', 0)} "
+                    f"| `{tstats.get('success_failure_ratio', '0:0')}` "
+                    f"| {_fmt_pct(tstats.get('success_rate'))} "
+                    f"| {tstats.get('simulated_errors', 0)} |"
+                )
+            body.append("")
 
     # Configuration
     config = metadata.get("config", {})
