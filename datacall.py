@@ -33,9 +33,7 @@ from datacore.tools import (
     ToolMetrics,
     TraceSynthesizer,
     format_tool_stats_line,
-    list_tools,
-    load_toolset,
-    synthesize_toolset,
+    resolve_catalog,
 )
 
 # ============================================================================
@@ -127,62 +125,6 @@ def extract_source_pairs(source_data: List[Dict[str, Any]]) -> List[Dict[str, st
             "answer": (answer or "").strip(),
         })
     return pairs
-
-
-def resolve_catalog(
-    mode: str,
-    import_path: str = "import",
-    custom_tools_file: str = "",
-    client: Optional[LLMClient] = None,
-    sample_prompts: Optional[List[str]] = None,
-    synthesize_count: int = 8,
-    disable_thinking: bool = False,
-    output_path: str = ".",
-    dataset_name: str = "toolcall-dataset",
-) -> List[ToolDefinition]:
-    """Load or synthesize the tool catalog according to *mode*."""
-    mode = (mode or "builtin").strip().lower()
-    if mode == "builtin":
-        return list_tools()
-
-    if mode == "custom":
-        if not custom_tools_file:
-            raise ValueError("TOOLSET_MODE='custom' requires CUSTOM_TOOLS_FILE to be set.")
-        tools_path = (
-            custom_tools_file
-            if os.path.isabs(custom_tools_file)
-            else os.path.join(import_path, custom_tools_file)
-        )
-        if not os.path.exists(tools_path):
-            raise FileNotFoundError(f"Custom tools file not found: {tools_path}")
-        return load_toolset(tools_path)
-
-    if mode == "synthesize":
-        if client is None:
-            raise ValueError("TOOLSET_MODE='synthesize' requires an LLMClient instance.")
-        tools = synthesize_toolset(
-            client=client,
-            topics_or_samples=sample_prompts or [],
-            count=synthesize_count,
-            disable_thinking=disable_thinking,
-        )
-        if not tools:
-            raise ValueError("Failed to synthesize any valid tool definitions.")
-        if output_path:
-            os.makedirs(output_path, exist_ok=True)
-            out_dict = {
-                t.name: {
-                    "description": t.description,
-                    "domain": t.domain,
-                    "tags": t.tags,
-                    "parameters": t.parameters,
-                }
-                for t in tools
-            }
-            save_json(out_dict, os.path.join(output_path, f"{dataset_name}-tools.json"))
-        return tools
-
-    raise ValueError(f"Unknown TOOLSET_MODE '{mode}'. Expected 'builtin', 'custom', or 'synthesize'.")
 
 
 def _find_local_dataset_file(import_path: str, custom_tools_file: str = "") -> str:

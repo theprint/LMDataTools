@@ -19,14 +19,16 @@ Builds validated ``Trace`` objects on top of ``datacore.tools.schema`` and
 from __future__ import annotations
 
 import json
+import os
 import random
 import re
 import threading
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from datacore.io.json_ops import save_json
 from datacore.llm.client import LLMClient, NO_THINK_EXTRA_BODY, run_concurrent
 from datacore.tools.metrics import ToolMetrics, is_simulated_error_result
-from datacore.tools.registry import list_tools
+from datacore.tools.registry import list_tools, load_toolset
 from datacore.tools.schema import ToolDefinition, Trace, validate_trace
 
 
@@ -283,12 +285,36 @@ def select_tools_for_prompt(
     return selected
 
 
+_ID_ARG_KEYS = frozenset({"doc_id", "job_id", "url", "path", "id", "file"})
+_ID_ARG_VALUE_RE = re.compile(
+    r"(?:https?://\S+|\b(?:doc|kb|job|cron|del|chg|rel|proj)[-_][a-z0-9_-]{2,}\b)",
+    re.IGNORECASE,
+)
+
+
+def _next_call_counter(messages: List[Dict[str, Any]]) -> int:
+    """Return a safe starting counter so new tool_call IDs stay globally unique."""
+    max_num = 0
+    total_calls = 0
+    for msg in messages or []:
+        if isinstance(msg, dict) and msg.get("role") == "assistant" and msg.get("tool_calls"):
+            for tc in msg["tool_calls"]:
+                total_calls += 1
+                if isinstance(tc, dict):
+                    cid = str(tc.get("id") or "")
+                    m = re.match(r"^call_(\d+)$", cid)
+                    if m:
+                        max_num = max(max_num, int(m.group(1)))
+    return max(max_num, total_calls)
+
+
 def plan_to_trace(
     user_prompt: str,
     plan: Dict[str, Any],
     tools: List[ToolDefinition],
     system_prompt: Optional[str] = None,
     metadata: Optional[Dict[str, Any]] = None,
+    call_id_offset: int = 0,
 ) -> Trace:
     """Convert an LLM-generated trace plan dict into a canonical ``Trace``."""
     messages: List[Dict[str, Any]] = []
@@ -296,7 +322,7 @@ def plan_to_trace(
         messages.append({"role": "system", "content": system_prompt})
     messages.append({"role": "user", "content": user_prompt})
 
-    call_counter = 0
+    call_counter = max(0, int(call_id_offset))
     raw_steps = plan.get("steps") or []
     for step in raw_steps:
         if not isinstance(step, dict):
@@ -423,11 +449,14 @@ def _normalize_ws_lower(text: str) -> str:
 def check_trace_quality(
     trace: Trace,
     reference_answer: Optional[str] = None,
+    prior_messages: Optional[List[Dict[str, Any]]] = None,
 ) -> List[str]:
     """Check semantic trace quality guards beyond schema/pattern structure.
 
     Flags:
       * duplicate ``(name, arguments)`` calls inside the same parallel turn
+      * causal forward references (parallel call referencing an ID/URL/path that
+        only appears in another call's result from the same turn)
       * tool observations that verbatim-echo the final assistant answer
       * meta-leakage phrases (e.g. "according to the reference answer")
     """
@@ -436,11 +465,24 @@ def check_trace_quality(
     if not trace.messages:
         return errors
 
-    # 1. Duplicate calls inside a single assistant turn
+    result_by_id: Dict[str, str] = {
+        str(m.get("tool_call_id")): str(m.get("content") or "").lower()
+        for m in trace.messages
+        if isinstance(m, dict) and m.get("role") == "tool" and m.get("tool_call_id") is not None
+    }
+    known_parts: List[str] = []
+    for pm in prior_messages or []:
+        if isinstance(pm, dict) and pm.get("content"):
+            known_parts.append(str(pm.get("content")).lower())
+    known_text = "\n".join(known_parts)
+
+    # 1. Duplicate calls, causal forward refs, and anti-leak on thoughts
     for idx, msg in enumerate(trace.messages):
-        if msg.get("role") == "assistant" and msg.get("tool_calls"):
+        role = msg.get("role")
+        if role == "assistant" and msg.get("tool_calls"):
+            calls = msg["tool_calls"]
             seen_calls: set[Tuple[str, str]] = set()
-            for call in msg["tool_calls"]:
+            for call in calls:
                 name = str(call.get("name") or "")
                 args = call.get("arguments")
                 try:
@@ -455,13 +497,48 @@ def check_trace_quality(
                 else:
                     seen_calls.add(sig)
 
-        # 3. Anti-leak check on non-empty assistant thoughts
-        if msg.get("role") == "assistant" and msg.get("tool_calls"):
+            # Causal forward-reference check inside parallel turns
+            if len(calls) >= 2:
+                for j, call_j in enumerate(calls):
+                    args_j = call_j.get("arguments")
+                    if not isinstance(args_j, dict):
+                        continue
+                    other_results = [
+                        result_by_id.get(str(call_i.get("id")), "")
+                        for i, call_i in enumerate(calls)
+                        if i != j
+                    ]
+                    if not any(other_results):
+                        continue
+                    for k, v in args_j.items():
+                        if not isinstance(v, str):
+                            continue
+                        val = v.strip()
+                        if len(val) < 6:
+                            continue
+                        if k not in _ID_ARG_KEYS and not _ID_ARG_VALUE_RE.search(val):
+                            continue
+                        low_val = val.lower()
+                        if low_val in known_text:
+                            continue
+                        if any(low_val in ores for ores in other_results if ores):
+                            errors.append(
+                                f"msg[{idx}]: parallel call '{call_j.get('name')}' references "
+                                f"'{val}' that only appears in another call's result from the "
+                                "same turn (must be sequential multi_hop)"
+                            )
+                            break
+
+            # Anti-leak check on non-empty assistant thoughts
             thought = str(msg.get("content") or "")
             if thought and _META_LEAK_RE.search(thought):
                 errors.append(
                     f"msg[{idx}]: assistant thought leaks meta-instructions or reference text"
                 )
+        elif role in ("system", "user", "tool"):
+            content = str(msg.get("content") or "")
+            if content:
+                known_text = f"{known_text}\n{content.lower()}" if known_text else content.lower()
 
     last = trace.messages[-1]
     if last.get("role") == "assistant" and not last.get("tool_calls"):
@@ -569,6 +646,88 @@ def synthesize_toolset(
         seen.add(name)
         tools.append(ToolDefinition.from_dict(name, entry))
     return tools
+
+
+def resolve_catalog(
+    mode: str,
+    import_path: str = "import",
+    custom_tools_file: str = "",
+    client: Optional[LLMClient] = None,
+    sample_prompts: Optional[List[str]] = None,
+    synthesize_count: int = 8,
+    disable_thinking: bool = False,
+    output_path: str = ".",
+    dataset_name: str = "toolcall-dataset",
+) -> List[ToolDefinition]:
+    """Load or synthesize the tool catalog according to *mode*."""
+    mode = (mode or "builtin").strip().lower()
+    if mode == "builtin":
+        return list_tools()
+
+    if mode == "custom":
+        if not custom_tools_file:
+            raise ValueError("TOOLSET_MODE='custom' requires CUSTOM_TOOLS_FILE to be set.")
+        tools_path = (
+            custom_tools_file
+            if os.path.isabs(custom_tools_file)
+            else os.path.join(import_path, custom_tools_file)
+        )
+        if not os.path.exists(tools_path):
+            raise FileNotFoundError(f"Custom tools file not found: {tools_path}")
+        return load_toolset(tools_path)
+
+    if mode == "synthesize":
+        if client is None:
+            raise ValueError("TOOLSET_MODE='synthesize' requires an LLMClient instance.")
+        tools = synthesize_toolset(
+            client=client,
+            topics_or_samples=sample_prompts or [],
+            count=synthesize_count,
+            disable_thinking=disable_thinking,
+        )
+        if not tools:
+            raise ValueError("Failed to synthesize any valid tool definitions.")
+        if output_path:
+            os.makedirs(output_path, exist_ok=True)
+            out_dict = {
+                t.name: {
+                    "description": t.description,
+                    "domain": t.domain,
+                    "tags": t.tags,
+                    "parameters": t.parameters,
+                }
+                for t in tools
+            }
+            save_json(out_dict, os.path.join(output_path, f"{dataset_name}-tools.json"))
+        return tools
+
+    raise ValueError(f"Unknown TOOLSET_MODE '{mode}'. Expected 'builtin', 'custom', or 'synthesize'.")
+
+
+def _format_prior_history(prior_messages: List[Dict[str, Any]]) -> str:
+    """Format prior conversation turns concisely for multi-turn tool synthesis."""
+    lines: List[str] = []
+    for msg in prior_messages or []:
+        if not isinstance(msg, dict):
+            continue
+        role = msg.get("role", "")
+        if role == "assistant" and msg.get("tool_calls"):
+            thought = (msg.get("content") or "").strip()
+            call_names = ", ".join(
+                f"{tc.get('name')}({json.dumps(tc.get('arguments', {}), ensure_ascii=False)[:120]})"
+                for tc in msg["tool_calls"]
+                if isinstance(tc, dict)
+            )
+            prefix = f"Assistant: {thought} " if thought else "Assistant: "
+            lines.append(f"{prefix}[called: {call_names}]")
+        elif role == "tool":
+            snippet = str(msg.get("content") or "").replace("\n", " ")[:240]
+            lines.append(f"Tool[{msg.get('name', '')}]: {snippet}")
+        elif role == "user":
+            lines.append(f"User: {msg.get('content', '')}")
+        elif role == "assistant":
+            lines.append(f"Assistant: {msg.get('content', '')}")
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
@@ -760,6 +919,131 @@ class TraceSynthesizer:
                         self._tool_usage_counts.get(t.name, 0) + 1
                     )
         print(f"  [tools] Giving up after {self.max_attempts} attempts for pattern '{resolved_pattern}'.")
+        return None
+
+    def synthesize_turn(
+        self,
+        prior_messages: List[Dict[str, Any]],
+        user_prompt: str,
+        tools: List[ToolDefinition],
+        pattern: str = "auto",
+        system_prompt: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> Optional[List[Dict[str, Any]]]:
+        """Synthesize a validated tool-calling response turn for an ongoing conversation.
+
+        Returns only the NEW assistant/tool/final-assistant messages (not repeating
+        ``prior_messages`` or ``user_prompt``), or ``None`` if all attempts fail.
+        """
+        resolved_pattern = self._choose_pattern() if pattern == "auto" else pattern
+        if resolved_pattern not in PATTERNS:
+            raise ValueError(f"Unknown trace pattern '{resolved_pattern}'. Expected one of {PATTERNS}.")
+
+        offered_tools = list(tools)
+        call_id_offset = _next_call_counter(prior_messages)
+        history_block = _format_prior_history(prior_messages)
+        tools_json = json.dumps(
+            [t.to_openai_schema() for t in offered_tools],
+            indent=2,
+            ensure_ascii=False,
+        )
+        thought_rule = (
+            "Include a concise 1-sentence `thought` in each step explaining why you are calling those tools."
+            if self.include_assistant_thought
+            else "Leave `thought` empty (\"\") on tool-call steps."
+        )
+
+        trace_meta = {"_tool": "dataconvo", "_version": "2.0", "_pattern": resolved_pattern}
+        if metadata:
+            trace_meta.update(metadata)
+
+        extra_body = NO_THINK_EXTRA_BODY if self.disable_thinking else None
+        feedback: Optional[List[str]] = None
+
+        for attempt in range(1, self.max_attempts + 1):
+            parts = [
+                "You are generating the assistant's next turn in a realistic multi-turn tool-calling conversation.",
+            ]
+            if history_block:
+                parts.append(f"Conversation so far:\n{history_block}")
+            parts.extend([
+                f"Latest user message:\n{user_prompt}",
+                _PATTERN_INSTRUCTIONS[resolved_pattern],
+                "Rules:",
+                "- Only call tools listed under Available tools below.",
+                "- Every argument must satisfy its tool's JSON Schema (required fields and exact types).",
+                "- Do NOT call irrelevant distractor tools just because they are available.",
+                "- In parallel turns, do NOT reference an ID/URL/path produced by another call in the same turn (use sequential multi_hop instead).",
+                "- Make simulated tool results realistic and coherent with the prior conversation.",
+                f"- {thought_rule}",
+                "- End with a clear, natural `final_answer` responding to the latest user message and grounded in the tool results.",
+                f"Available tools:\n{tools_json}",
+            ])
+            if feedback:
+                bullet_errors = "\n".join(f"  - {e}" for e in feedback)
+                parts.append(
+                    "Your previous attempt failed validation. Fix ALL of these issues:\n"
+                    f"{bullet_errors}"
+                )
+
+            try:
+                plan = self.client.call_structured(
+                    prompt="\n\n".join(parts),
+                    system_prompt=system_prompt,
+                    schema=_TRACE_PLAN_SCHEMA,
+                    schema_name="tool_trace_plan",
+                    temperature=self.temperature,
+                    max_tokens=self.max_tokens,
+                    extra_body=extra_body,
+                )
+            except Exception as exc:  # noqa: BLE001
+                self.metrics.record_attempt_failure(None, [], [], [], llm_error=True)
+                feedback = [f"Structured call failed: {type(exc).__name__}: {str(exc)[:160]}"]
+                print(f"  [tools] Turn attempt {attempt}/{self.max_attempts} failed: {feedback[0]}")
+                continue
+
+            turn_trace = plan_to_trace(
+                user_prompt=user_prompt,
+                plan=plan,
+                tools=offered_tools,
+                metadata=trace_meta,
+                call_id_offset=call_id_offset,
+            )
+            # Strip the synthetic leading user message so we return only new assistant/tool turns.
+            new_msgs = turn_trace.messages[1:]
+            combined_trace = Trace(
+                messages=list(prior_messages) + [{"role": "user", "content": user_prompt}] + new_msgs,
+                tools=offered_tools,
+                metadata=trace_meta,
+            )
+
+            schema_errors = _validate_trace_safe(turn_trace)
+            if not schema_errors:
+                _, combined_errs = validate_trace(combined_trace)
+                schema_errors.extend(combined_errs)
+            pattern_errors = check_pattern_conformance(turn_trace, resolved_pattern)
+            quality_errors = check_trace_quality(turn_trace, prior_messages=prior_messages)
+            errors = schema_errors + pattern_errors + quality_errors
+
+            if not errors:
+                self.metrics.record_entry_outcome(
+                    offered_tools, turn_trace, resolved_pattern, attempt
+                )
+                return new_msgs
+
+            self.metrics.record_attempt_failure(
+                turn_trace, schema_errors, pattern_errors, quality_errors
+            )
+            feedback = errors
+            print(
+                f"  [tools] Turn attempt {attempt}/{self.max_attempts} invalid "
+                f"({resolved_pattern}): {'; '.join(errors[:3])}"
+            )
+
+        self.metrics.record_entry_outcome(
+            offered_tools, None, resolved_pattern, self.max_attempts
+        )
+        print(f"  [tools] Giving up on turn after {self.max_attempts} attempts ({resolved_pattern}).")
         return None
 
     def synthesize_batch(

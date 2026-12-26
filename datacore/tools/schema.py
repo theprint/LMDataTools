@@ -350,3 +350,196 @@ def to_sharegpt_entry(trace: Trace) -> Dict[str, Any]:
     }
     _carry_metadata(entry, trace.metadata)
     return entry
+
+
+def chatml_entry_to_sharegpt(entry: Dict[str, Any]) -> Dict[str, Any]:
+    """Convert a serialized tool-bearing ChatML entry to ShareGPT form.
+
+    Parallel ``tool_calls`` are flattened to sequential ``function_call`` /
+    ``observation`` pairs, and ``tools`` is serialized as a JSON string.
+    """
+    raw_messages = entry.get("messages") or []
+    results_by_id: Dict[str, str] = {
+        m.get("tool_call_id"): str(m.get("content") or "")
+        for m in raw_messages
+        if isinstance(m, dict) and m.get("role") == "tool"
+    }
+
+    role_map = {"user": "human", "assistant": "gpt", "system": "system"}
+    conversations: List[Dict[str, str]] = []
+    for msg in raw_messages:
+        if not isinstance(msg, dict):
+            continue
+        role = msg.get("role")
+        if role == "tool":
+            continue
+        if role == "assistant" and msg.get("tool_calls"):
+            text = msg.get("content") or ""
+            if isinstance(text, str) and text.strip():
+                conversations.append({"from": "gpt", "value": text})
+            for tc in msg["tool_calls"]:
+                if not isinstance(tc, dict):
+                    continue
+                fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+                name = str(fn.get("name") or "")
+                raw_args = fn.get("arguments")
+                if raw_args is None:
+                    args: Any = {}
+                elif isinstance(raw_args, str):
+                    try:
+                        parsed = json.loads(raw_args) if raw_args.strip() else {}
+                        args = parsed if isinstance(parsed, dict) else raw_args
+                    except (json.JSONDecodeError, ValueError):
+                        args = raw_args
+                else:
+                    args = raw_args
+
+                conversations.append({
+                    "from": "function_call",
+                    "value": json.dumps({"name": name, "arguments": args}, ensure_ascii=False),
+                })
+                cid = tc.get("id")
+                conversations.append({
+                    "from": "observation",
+                    "value": results_by_id.get(cid, ""),
+                })
+        else:
+            conversations.append({
+                "from": role_map.get(role, str(role or "")),
+                "value": str(msg.get("content") if msg.get("content") is not None else ""),
+            })
+
+    out: Dict[str, Any] = {"conversations": conversations}
+    if "tools" in entry:
+        raw_tools = entry["tools"]
+        if isinstance(raw_tools, str):
+            out["tools"] = raw_tools
+        else:
+            out["tools"] = json.dumps(raw_tools, ensure_ascii=False)
+    _carry_metadata(out, entry)
+    return out
+
+
+def sharegpt_entry_to_chatml(entry: Dict[str, Any]) -> Dict[str, Any]:
+    """Convert a serialized tool-bearing ShareGPT entry to native ChatML form.
+
+    Reconstructs ``assistant.tool_calls[]`` (with dict ``arguments``), paired
+    ``role: "tool"`` messages with unique IDs, and a parsed ``tools`` list.
+    """
+    convs = entry.get("conversations") or []
+    role_map = {"human": "user", "gpt": "assistant", "system": "system"}
+    messages: List[Dict[str, Any]] = []
+    call_counter = 0
+    i = 0
+
+    while i < len(convs):
+        turn = convs[i]
+        if not isinstance(turn, dict):
+            i += 1
+            continue
+        role = turn.get("from", "")
+        val = turn.get("value") if turn.get("value") is not None else ""
+
+        # Merge an assistant thought turn directly preceding a function_call
+        if (
+            role in ("gpt", "assistant")
+            and i + 1 < len(convs)
+            and isinstance(convs[i + 1], dict)
+            and convs[i + 1].get("from") == "function_call"
+        ):
+            thought_text = str(val) if str(val).strip() else None
+            i += 1
+            turn = convs[i]
+            val = turn.get("value") if turn.get("value") is not None else ""
+            role = "function_call"
+        else:
+            thought_text = None
+
+        if role == "function_call":
+            call_counter += 1
+            cid = f"call_{call_counter}"
+            try:
+                payload = json.loads(val) if isinstance(val, str) else val
+            except (json.JSONDecodeError, ValueError):
+                payload = {}
+            if not isinstance(payload, dict):
+                payload = {}
+            name = str(payload.get("name") or "")
+            raw_args = payload.get("arguments")
+            if raw_args is None:
+                args: Any = {}
+            elif isinstance(raw_args, str):
+                try:
+                    parsed = json.loads(raw_args) if raw_args.strip() else {}
+                    args = parsed if isinstance(parsed, dict) else raw_args
+                except (json.JSONDecodeError, ValueError):
+                    args = raw_args
+            else:
+                args = raw_args
+
+            messages.append({
+                "role": "assistant",
+                "content": thought_text,
+                "tool_calls": [
+                    {
+                        "id": cid,
+                        "type": "function",
+                        "function": {"name": name, "arguments": args},
+                    }
+                ],
+            })
+
+            if (
+                i + 1 < len(convs)
+                and isinstance(convs[i + 1], dict)
+                and convs[i + 1].get("from") == "observation"
+            ):
+                obs_val = convs[i + 1].get("value")
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": cid,
+                    "name": name,
+                    "content": str(obs_val if obs_val is not None else ""),
+                })
+                i += 2
+            else:
+                i += 1
+            continue
+
+        if role == "observation":
+            # Orphan observation without preceding function_call: preserve safely
+            messages.append({
+                "role": "tool",
+                "tool_call_id": f"call_{max(1, call_counter)}",
+                "name": "",
+                "content": str(val),
+            })
+            i += 1
+            continue
+
+        messages.append({
+            "role": role_map.get(role, role),
+            "content": str(val),
+        })
+        i += 1
+
+    out: Dict[str, Any] = {"messages": messages}
+    if "tools" in entry:
+        raw_tools = entry["tools"]
+        if isinstance(raw_tools, str):
+            try:
+                parsed_tools = json.loads(raw_tools)
+                out["tools"] = parsed_tools if isinstance(parsed_tools, list) else []
+            except (json.JSONDecodeError, ValueError):
+                out["tools"] = []
+        elif isinstance(raw_tools, list):
+            out["tools"] = list(raw_tools)
+        else:
+            out["tools"] = []
+    _carry_metadata(out, entry)
+    if out.get("_pattern") == "parallel":
+        # ShareGPT flattening is one-call-per-turn, so reconstructed ChatML turns
+        # are sequential (1 call each); keep provenance without mislabeling.
+        out.pop("_pattern", None)
+        out["_pattern_original"] = "parallel"
+    return out

@@ -14,8 +14,7 @@ Three-layer build:
 3. **`USE_TOOLS` toggle** in conversation-producing generators (dataconvo, datathink)
    as a fast follow, once the engine exists.
 
-> **Status:** **Phase 1**, **Phase 2**, and **Phase 2.1** are implemented and verified.
-> **Phase 3** (optional `USE_TOOLS` toggle in `dataconvo` / `datathink`) remains as a fast follow.
+> **Status:** **Phase 1**, **Phase 2**, **Phase 2.1**, and **Phase 3 (3A / 3B / 3C)** are implemented and verified offline (live Phase 3 GPU validation pending once the active `GameMastering-Toolcalls` run finishes).
 
 ---
 
@@ -205,3 +204,19 @@ Implemented across `datacore/tools/metrics.py`, `datacore/tools/synthesizer.py`,
 - **Verification & evaluation harness (`datacore/tools/verify.py`)**:
   - `python -m datacore.tools.verify check <dataset.json> [--tokenizer <hf_id>] [--output <report.json>]`: validates ChatML (enforcing dict `arguments` and non-empty `tools[]`) and ShareGPT entries, quality guards, `_pattern` conformance, and optional `apply_chat_template` dry-runs to catch silent template drops.
   - `python -m datacore.tools.verify eval <eval.json> --base-url <url> --model <model> [--concurrency N] [--output <report.json>]`: replays held-out ChatML `_eval` splits against any OpenAI-compatible endpoint and reports call-vs-decline precision/recall/F1/accuracy, tool selection accuracy, argument schema validity, parallel-call accuracy, and per-tool breakdowns.
+
+---
+
+## Phase 3 — Tool-Safe Downstream Pipeline, Multi-Turn DataConvo & Agentic DataThink
+
+- **Phase 3A — Tool-Safe Downstream Pipeline (`schema.py`, `formats.py`, `json_ops.py`, `reformat.py`, `datamix.py`)**:
+  - `chatml_entry_to_sharegpt()` and `sharegpt_entry_to_chatml()` handle cross-format tool conversions (flattened `function_call`/`observation` ↔ native `tool_calls[]` with dict `arguments`, merging preceding `gpt` thought turns; flattened `"parallel"` metadata moves to `"_pattern_original"` on reverse conversion to stay truthful).
+  - `DatasetFormatter` and `reformat.py` convert tool-bearing ChatML ↔ ShareGPT and refuse lossy `alpaca`/`qa` targets.
+  - `datamix.py` (`build_mixed_row`, `normalize_mixed_output`) preserves tool-bearing rows intact (including `content: None` call turns via `extract_first_turn()`), refuses `alpaca`/`qa` when tools are present, and pads non-tool rows with uniform `"tools": []` (ChatML) or `"[]"` (ShareGPT) when mixed with tool-bearing rows.
+- **Phase 3B — Multi-Turn Agent Conversations (`synthesizer.py`, `dataconvo.py`, webapp)**:
+  - Added causal forward-reference guard in `check_trace_quality()` (rejects parallel calls referencing an ID/URL/path that only appears in another call's result from the same turn).
+  - Added `_next_call_counter()`, `call_id_offset` in `plan_to_trace()`, `TraceSynthesizer.synthesize_turn()`, and shared `resolve_catalog()`.
+  - `dataconvo.py` supports `OUTPUT_FORMAT` (`chatml`/`sharegpt`), `USE_TOOLS`, `TOOLSET_MODE`, `MIN_TOOLS`/`MAX_TOOLS`, `TOOL_TURN_PROBABILITY`, preserving Turn-1 `DataCall` traces, metrics checkpointing, and `TOOL_STATS` emission.
+- **Phase 3C — Agentic Reasoning + Tool Calling (`datathink.py`, webapp)**:
+  - Supports `ChatML` inputs/outputs, inline `<think>...</think>` injection before tool-call turns and final answers (`insert_reasoning_into_tool_trace()`), and `USE_TOOLS` synthesis (`synthesize_thinking_tool_trace()`) with `TOOL_STATS` telemetry.
+  - Webapp shares format-gated `buildToolCallingSectionHTML` / `initToolCallingSection` / `populateToolCallingFields` across DataConvo and DataThink.

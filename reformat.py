@@ -3,6 +3,7 @@ import json
 import os
 import sys
 from tqdm import tqdm
+from datacore.io.formats import detect_format as detect_dataset_format, has_tool_calls
 from datacore.io.json_ops import DatasetFormatter
 from datacore.io.split import split_eval, save_split
 from datacore.progress import ProgressReporter
@@ -49,18 +50,8 @@ def main():
             print("ERROR: Input file is empty or not in a valid JSON/JSONL format.", file=sys.stderr)
             sys.exit(1)
 
-        # --- Helper to detect format ---
-        def detect_format(entry):
-            if "conversations" in entry and isinstance(entry["conversations"], list): return "sharegpt"
-            if "messages" in entry and isinstance(entry["messages"], list):
-                msgs = entry["messages"]
-                if msgs and "role" in msgs[0] and "content" in msgs[0]: return "chatml"
-            if "instruction" in entry and "output" in entry: return "alpaca"
-            if "question" in entry and "answer" in entry: return "qa"
-            return "unknown"
-
         # --- Validation Step 1: Detect source format ---
-        source_format = detect_format(data[0])
+        source_format = detect_dataset_format(data)
         if source_format == "unknown" or not source_format:
             print(f"ERROR: The source file does not appear to be in a supported format (Alpaca, ShareGPT, ChatML, or Q&A).", file=sys.stderr)
             sys.exit(1)
@@ -70,6 +61,15 @@ def main():
         # --- Validation Step 2: Check if source and target formats are the same ---
         if source_format == target_format:
             print(f"ERROR: Source format ({source_format}) is the same as the target format ({target_format}). No conversion needed.", file=sys.stderr)
+            sys.exit(1)
+
+        # --- Validation Step 3: Refuse lossy downgrade of tool-calling traces ---
+        if has_tool_calls(data) and target_format not in ("chatml", "sharegpt"):
+            print(
+                f"ERROR: Tool-calling traces require 'chatml' or 'sharegpt' target format "
+                f"(got '{target_format}').",
+                file=sys.stderr,
+            )
             sys.exit(1)
         
         # --- Initialize Formatter from datacore ---

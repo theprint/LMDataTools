@@ -198,6 +198,13 @@ class DatasetFormatter:
         """
         Reformats a single data entry from the source to the target format.
         """
+        from datacore.io.formats import is_tool_bearing
+
+        if is_tool_bearing(entry) and self.to_format in ("alpaca", "qa"):
+            raise ValueError(
+                f"Tool-calling entries cannot be reformatted to '{self.to_format}'. "
+                "Use 'chatml' or 'sharegpt'."
+            )
         if self.needs_reformatting(entry):
             new_entry = self.converter(entry)
             new_entry["_reformatted"] = True
@@ -292,6 +299,12 @@ class DatasetFormatter:
 
     def _from_sharegpt_to_chatml(self, entry: Dict) -> Dict:
         """Converts a ShareGPT conversation to ChatML format, preserving all turns."""
+        from datacore.io.formats import is_tool_bearing
+
+        if is_tool_bearing(entry):
+            from datacore.tools.schema import sharegpt_entry_to_chatml
+            return sharegpt_entry_to_chatml(entry)
+
         role_map = {"human": "user", "gpt": "assistant", "system": "system"}
         messages = [
             {"role": role_map.get(turn.get("from", ""), turn.get("from", "")),
@@ -302,6 +315,12 @@ class DatasetFormatter:
 
     def _from_chatml_to_sharegpt(self, entry: Dict) -> Dict:
         """Converts a ChatML messages list to ShareGPT conversation format."""
+        from datacore.io.formats import is_tool_bearing
+
+        if is_tool_bearing(entry):
+            from datacore.tools.schema import chatml_entry_to_sharegpt
+            return chatml_entry_to_sharegpt(entry)
+
         role_map = {"user": "human", "assistant": "gpt", "system": "system"}
         conversations = [
             {"from": role_map.get(msg.get("role", ""), msg.get("role", "")),

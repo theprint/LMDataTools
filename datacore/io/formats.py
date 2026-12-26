@@ -104,6 +104,13 @@ def to_sharegpt(data: List[Dict[str, Any]],
             sharegpt_data.append(conversation)
             continue
 
+        # Cross-format tool-bearing ChatML -> ShareGPT (flatten parallel calls)
+        if is_tool_bearing(entry) and isinstance(entry.get("messages"), list):
+            from datacore.tools.schema import chatml_entry_to_sharegpt
+            conversation = chatml_entry_to_sharegpt(entry)
+            sharegpt_data.append(conversation)
+            continue
+
         # Fast path: full multi-turn conversation preserved from a conversation-type source.
         # Use it directly so system prompts and all turns are retained as-is.
         if "_conversations" in entry:
@@ -206,6 +213,13 @@ def to_chatml(data: List[Dict[str, Any]],
             for k, v in entry.items():
                 if k.startswith("_"):
                     record[k] = v
+            chatml_data.append(record)
+            continue
+
+        # Cross-format tool-bearing ShareGPT -> ChatML (reconstruct tool_calls + tools[])
+        if is_tool_bearing(entry) and isinstance(entry.get("conversations"), list):
+            from datacore.tools.schema import sharegpt_entry_to_chatml
+            record = sharegpt_entry_to_chatml(entry)
             chatml_data.append(record)
             continue
 

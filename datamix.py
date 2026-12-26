@@ -10,9 +10,8 @@ import os
 import json
 import random
 from datetime import datetime
-from datasets import load_dataset
 from datacore.io.json_ops import save_json
-from datacore.io.formats import apply_output_format
+from datacore.io.formats import apply_output_format, extract_first_turn, is_tool_bearing
 from datacore.io.loaders import load_local_dataset
 from datacore.io.split import split_eval, save_split
 from datacore.cleaning.dedup import exact_dedup
@@ -147,7 +146,7 @@ def extract_conversations_from_entry(entry, dataset_name):
         return _normalize_conversations(entry.get("conversations", []))
 
     # OpenAI/ChatML — messages key with role/content dicts
-    if "messages" in entry or override == "messages":
+    if "messages" in entry or override in ("messages", "chatml"):
         return _normalize_conversations(entry.get("messages", []))
 
     # ChatML list stored in the "input" field, final response in "output"
@@ -285,22 +284,18 @@ def extract_qa_from_entry(entry, dataset_name):
         defn = FORMAT_BY_NAME.get(override)
         if defn:
             # Conversation/chat formats are handled below; named definitions extracted here
-            if override not in ("sharegpt", "messages", "chatml_input"):
+            if override not in ("sharegpt", "messages", "chatml", "chatml_input"):
                 return _extract_from_definition(entry, defn)
 
-    # 2. ShareGPT conversations (from/value keys)
+    # 2. ShareGPT conversations (from/value keys) — tool-aware & multi-turn safe
     if "conversations" in entry or override == "sharegpt":
-        convs     = entry.get("conversations", [])
-        user_msg  = next((m.get("value", "") for m in convs if m.get("from") in ["user", "human"]), "")
-        asst_msg  = next((m.get("value", "") for m in convs if m.get("from") in ["assistant", "gpt"]), "")
-        return user_msg, "", asst_msg
+        user_msg, asst_msg = extract_first_turn(entry)
+        return user_msg or "", "", asst_msg or ""
 
-    # 3. OpenAI/ChatML — messages key (list of role/content dicts)
-    if "messages" in entry or override == "messages":
-        msgs     = entry.get("messages", [])
-        user_msg = next((m.get("content", "") for m in msgs if m.get("role") == "user"), "")
-        asst_msg = next((m.get("content", "") for m in msgs if m.get("role") == "assistant"), "")
-        return user_msg, "", asst_msg
+    # 3. OpenAI/ChatML — messages key (role/content + optional tool_calls)
+    if "messages" in entry or override in ("messages", "chatml"):
+        user_msg, asst_msg = extract_first_turn(entry)
+        return user_msg or "", "", asst_msg or ""
 
     # 3b. OpenAI/ChatML — messages list in "input" field, response in "output"
     input_val = entry.get("input")
@@ -329,6 +324,55 @@ def validate_entry(instruction, output):
     return True
 
 
+def build_mixed_row(entry, dataset_name, source_label):
+    """Normalize a single source entry while preserving tool-calling traces intact."""
+    instruction, input_text, output = extract_qa_from_entry(entry, dataset_name)
+    if not validate_entry(instruction, output):
+        return None
+    row = {
+        "source":      source_label,
+        "instruction": instruction,
+        "input":       input_text,
+        "output":      output,
+        "_tool":       "datamix",
+        "_version":    "2.0",
+    }
+    if is_tool_bearing(entry):
+        if isinstance(entry.get("messages"), list):
+            row["messages"] = list(entry["messages"])
+        elif isinstance(entry.get("conversations"), list):
+            row["conversations"] = list(entry["conversations"])
+        if "tools" in entry:
+            row["tools"] = entry["tools"]
+        if "_pattern" in entry:
+            row["_pattern"] = entry["_pattern"]
+    else:
+        convs = extract_conversations_from_entry(entry, dataset_name)
+        if convs is not None:
+            row["_conversations"] = convs
+    return row
+
+
+def normalize_mixed_output(rows, output_format):
+    """Format mixed rows and ensure uniform ``tools`` schema when traces are present."""
+    has_tools = any(is_tool_bearing(e) for e in rows)
+    if has_tools and output_format not in ("chatml", "sharegpt"):
+        raise ValueError(
+            f"Mixed dataset contains tool-calling traces which require 'chatml' or "
+            f"'sharegpt' output format (got '{output_format}')."
+        )
+    out, fmt = apply_output_format(
+        rows, output_format,
+        instruction_key="instruction", output_key="output", input_key="input",
+    )
+    if has_tools:
+        empty_tools = [] if fmt == "chatml" else "[]"
+        for item in out:
+            if "tools" not in item:
+                item["tools"] = list(empty_tools) if isinstance(empty_tools, list) else empty_tools
+    return out, fmt
+
+
 def process_dataset(dataset_name, weight, subset, hf_token, seed, total_samples, source_type="huggingface"):
     """Load, shuffle, sample, and normalise a dataset (HuggingFace or local file)."""
     print(f"\nProcessing: {dataset_name} ({source_type})")
@@ -354,25 +398,14 @@ def process_dataset(dataset_name, weight, subset, hf_token, seed, total_samples,
 
         processed = []
         for entry in entries[:samples_count]:
-            instruction, input_text, output = extract_qa_from_entry(entry, dataset_name)
-            if not validate_entry(instruction, output):
-                continue
-            row = {
-                "source":      f"local:{dataset_name}",
-                "instruction": instruction,
-                "input":       input_text,
-                "output":      output,
-                "_tool":       "datamix",
-                "_version":    "2.0",
-            }
-            convs = extract_conversations_from_entry(entry, dataset_name)
-            if convs is not None:
-                row["_conversations"] = convs
-            processed.append(row)
+            row = build_mixed_row(entry, dataset_name, f"local:{dataset_name}")
+            if row is not None:
+                processed.append(row)
         print(f"  Kept {len(processed)} valid entries")
         return processed
 
     try:
+        from datasets import load_dataset
         if subset:
             ds = load_dataset(dataset_name, subset, split="train", token=hf_token)
         else:
@@ -395,23 +428,9 @@ def process_dataset(dataset_name, weight, subset, hf_token, seed, total_samples,
     processed = []
     for i in range(samples_count):
         entry = dict(ds[i])
-        instruction, input_text, output = extract_qa_from_entry(entry, dataset_name)
-
-        if not validate_entry(instruction, output):
-            continue
-
-        row = {
-            "source":      dataset_name,
-            "instruction": instruction,
-            "input":       input_text,
-            "output":      output,
-            "_tool":       "datamix",
-            "_version":    "2.0",
-        }
-        convs = extract_conversations_from_entry(entry, dataset_name)
-        if convs is not None:
-            row["_conversations"] = convs
-        processed.append(row)
+        row = build_mixed_row(entry, dataset_name, dataset_name)
+        if row is not None:
+            processed.append(row)
 
     print(f"  Kept {len(processed)} valid entries")
     return processed
@@ -468,14 +487,14 @@ if __name__ == "__main__":
     timestamp = datetime.now().strftime("%d%m%y")
     size_k    = round(len(all_data) / 1000, 2)
 
-    train_out, fmt = apply_output_format(
-        train_data, OUTPUT_FORMAT,
-        instruction_key="instruction", output_key="output", input_key="input",
-    )
-    eval_out, _ = apply_output_format(
-        eval_data, OUTPUT_FORMAT,
-        instruction_key="instruction", output_key="output", input_key="input",
-    ) if eval_data else ([], fmt)
+    try:
+        train_out, fmt = normalize_mixed_output(train_data, OUTPUT_FORMAT)
+        eval_out, _ = (
+            normalize_mixed_output(eval_data, OUTPUT_FORMAT) if eval_data else ([], fmt)
+        )
+    except ValueError as exc:
+        print(f"ERROR: {exc}")
+        exit(1)
 
     filename = f"{DATASET_NAME}-{fmt.capitalize()}-{size_k}k-{timestamp}.json"
     filepath = os.path.join(OUTPUT_PATH, filename)

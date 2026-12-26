@@ -842,7 +842,25 @@ let currentTool = null;
                     
                     validateForm();
                     break;
-                case 'dataconvo':
+                case 'dataconvo': {
+                    let prefFormat = 'sharegpt';
+                    let toolCount = 19;
+                    try {
+                        const [prefResp, catResp] = await Promise.all([
+                            fetch('/api/settings/global/prefs'),
+                            fetch('/api/tools/catalog'),
+                        ]);
+                        if (prefResp.ok) {
+                            const prefs = await prefResp.json();
+                            prefFormat = (prefs.preferred_output_format || 'sharegpt').toLowerCase();
+                        }
+                        if (catResp.ok) {
+                            const cat = await catResp.json();
+                            if (Array.isArray(cat.tools)) toolCount = cat.tools.length;
+                        }
+                    } catch (e) {
+                        console.warn('Could not load DataConvo prefs/catalog:', e);
+                    }
                     formHTML += `
                         <div class="form-group">
                             <label>Dataset Name</label>
@@ -868,18 +886,17 @@ let currentTool = null;
                             <label>Save Interval</label>
                             <input type="number" id="save_interval" value="100">
                         </div>
+                        ${buildToolCallingSectionHTML('dataconvo', prefFormat, toolCount, { showTurnProbability: true })}
                         ${evalSplitFieldsHTML()}
                     `;
                     formHTML += await buildPersonaSelector();
                     newConfigContent.innerHTML = formHTML;
                     initEvalSplitToggle();
-                    // Add event listener for the slider to update a hidden input or a variable
+                    initToolCallingSection('dataconvo');
                     const slider = document.getElementById('round_weights_slider');
-                    slider.addEventListener('input', () => {
-                        // The value will be read directly when getConfig() is called.
-                        // No need for a hidden input.
-                    });
+                    slider.addEventListener('input', () => {});
                     break;
+                }
 
                 case 'reformat':
                     formHTML += `
@@ -906,7 +923,25 @@ let currentTool = null;
                     initEvalSplitToggle();
                     break;
 
-                case 'datathink':
+                case 'datathink': {
+                    let prefFormat = 'qa';
+                    let toolCount = 19;
+                    try {
+                        const [prefResp, catResp] = await Promise.all([
+                            fetch('/api/settings/global/prefs'),
+                            fetch('/api/tools/catalog'),
+                        ]);
+                        if (prefResp.ok) {
+                            const prefs = await prefResp.json();
+                            prefFormat = (prefs.preferred_output_format || 'qa').toLowerCase();
+                        }
+                        if (catResp.ok) {
+                            const cat = await catResp.json();
+                            if (Array.isArray(cat.tools)) toolCount = cat.tools.length;
+                        }
+                    } catch (e) {
+                        console.warn('Could not load DataThink prefs/catalog:', e);
+                    }
                     formHTML += `
                         <div class="form-group">
                             <label>Dataset Name</label>
@@ -920,7 +955,7 @@ let currentTool = null;
                                 <option value="generate_new">Generate New — questions only, build from scratch</option>
                             </select>
                             <p style="color: #8a93a2; font-size: 12px; margin-top: 5px;">
-                                <strong>Insert Reasoning:</strong> adds a &lt;think&gt; block to each entry; original answer is kept unchanged.<br>
+                                <strong>Insert Reasoning:</strong> adds a &lt;think&gt; block to each entry (or every assistant turn of a tool trace); original answer is kept unchanged.<br>
                                 <strong>Regenerate:</strong> reasons from the existing question and produces a fresh answer, replacing the original.<br>
                                 <strong>Generate New:</strong> upload questions only — reasoning and answer are generated from scratch.
                             </p>
@@ -928,7 +963,7 @@ let currentTool = null;
                         <div class="form-group">
                             <label>Source File (.json or .jsonl)</label>
                             <input type="file" id="file" accept=".json,.jsonl">
-                            <p style="color: #8a93a2; font-size: 12px; margin-top: 5px;">Supports Alpaca, ShareGPT, and Q&A formats</p>
+                            <p style="color: #8a93a2; font-size: 12px; margin-top: 5px;">Supports Alpaca, ShareGPT, ChatML (including tool traces), and Q&amp;A formats</p>
                         </div>
                         <div class="form-group">
                             <label>Reasoning Depth</label>
@@ -962,12 +997,15 @@ let currentTool = null;
                             <label>Save Interval</label>
                             <input type="number" id="save_interval" value="50">
                         </div>
+                        ${buildToolCallingSectionHTML('datathink', prefFormat, toolCount, { showPatternMode: true, hideIncludeThought: true })}
                         ${evalSplitFieldsHTML()}
                     `;
                     formHTML += await buildPersonaSelector();
                     newConfigContent.innerHTML = formHTML;
                     initEvalSplitToggle();
+                    initToolCallingSection('datathink');
                     break;
+                }
 
                 case 'datadoubler':
                     formHTML += `
@@ -1548,18 +1586,36 @@ let currentTool = null;
                 case 'datamix':
                     isValid = config.dataset_name && config.total_samples > 0;
                     break;
-                case 'dataconvo':
+                case 'dataconvo': {
                     const convoFile = document.getElementById('file').files;
-                    isValid = config.dataset_name && convoFile && convoFile.length > 0;
+                    const useToolsEl = document.getElementById('use_tools');
+                    let toolsOk = true;
+                    if (useToolsEl && useToolsEl.checked) {
+                        const fmtOk = (document.getElementById('dataconvo_format_ok') || {}).value === '1';
+                        const mode = (document.getElementById('toolset_mode') || {}).value || 'builtin';
+                        const hasCustom = mode !== 'custom' || !!((document.getElementById('custom_tools_file') || {}).files || []).length;
+                        toolsOk = fmtOk && hasCustom;
+                    }
+                    isValid = config.dataset_name && convoFile && convoFile.length > 0 && toolsOk;
                     break;
+                }
                 case 'reformat':
                     const reformatFile = document.getElementById('file').files;
                     isValid = config.dataset_name && reformatFile && reformatFile.length > 0;
                     break;
-                case 'datathink':
+                case 'datathink': {
                     const thinkFile = document.getElementById('file').files;
-                    isValid = config.dataset_name && thinkFile && thinkFile.length > 0;
+                    const useToolsEl = document.getElementById('use_tools');
+                    let toolsOk = true;
+                    if (useToolsEl && useToolsEl.checked) {
+                        const fmtOk = (document.getElementById('datathink_format_ok') || {}).value === '1';
+                        const mode = (document.getElementById('toolset_mode') || {}).value || 'builtin';
+                        const hasCustom = mode !== 'custom' || !!((document.getElementById('custom_tools_file') || {}).files || []).length;
+                        toolsOk = fmtOk && hasCustom;
+                    }
+                    isValid = config.dataset_name && thinkFile && thinkFile.length > 0 && toolsOk;
                     break;
+                }
                 case 'datadoubler': {
                     const srcType = (document.getElementById('source_type') || {}).value || 'local';
                     let hasSource = false;
@@ -1640,6 +1696,7 @@ let currentTool = null;
                                 <optgroup label="Common">
                                     <option value="alpaca">Alpaca (instruction / input / output)</option>
                                     <option value="sharegpt">ShareGPT (conversations)</option>
+                                    <option value="chatml">ChatML (messages)</option>
                                     <option value="qa">Q&amp;A (question / answer)</option>
                                 </optgroup>
                                 <optgroup label="Instruction variants">
@@ -1976,12 +2033,27 @@ let currentTool = null;
                         alert('Please select a file to upload.');
                         return;
                     }
+                    const useTools = !!(document.getElementById('use_tools') && document.getElementById('use_tools').checked);
+                    const toolsetMode = (document.getElementById('toolset_mode') || {}).value || 'builtin';
                     formData.append('file', file);
                     formData.append('dataset_name', config.dataset_name);
                     formData.append('save_interval', config.save_interval);
                     formData.append('round_weights', JSON.stringify(config.round_weights));
                     formData.append('use_persona', config.use_persona);
                     formData.append('persona_name', config.persona_name || '');
+                    formData.append('use_tools', useTools);
+                    formData.append('toolset_mode', toolsetMode);
+                    formData.append('synthesize_tool_count', config.synthesize_tool_count || 8);
+                    formData.append('min_tools', config.min_tools || 6);
+                    formData.append('max_tools', config.max_tools || 12);
+                    formData.append('tool_turn_probability', config.tool_turn_probability !== undefined ? config.tool_turn_probability : 0.5);
+                    formData.append('include_thought', config.include_thought !== undefined ? !!config.include_thought : true);
+                    formData.append('disable_thinking', !!config.disable_thinking);
+                    if (useTools && toolsetMode === 'custom') {
+                        const tf = document.getElementById('custom_tools_file').files[0];
+                        if (!tf) { alert('Please select a custom tools JSON file.'); return; }
+                        formData.append('custom_tools_file', tf);
+                    }
                     formData.append('eval_split_enabled', !!config.eval_split_enabled);
                     formData.append('eval_split_ratio', config.eval_split_ratio || 0.05);
                     formData.append('llm_settings', JSON.stringify(config.llm_settings));
@@ -2108,6 +2180,8 @@ let currentTool = null;
                         alert('Please select a file to upload.');
                         return;
                     }
+                    const useTools = !!(document.getElementById('use_tools') && document.getElementById('use_tools').checked);
+                    const toolsetMode = (document.getElementById('toolset_mode') || {}).value || 'builtin';
                     formData.append('file', file);
                     formData.append('dataset_name', config.dataset_name);
                     formData.append('save_interval', config.save_interval);
@@ -2117,6 +2191,18 @@ let currentTool = null;
                     formData.append('think_mode', config.think_mode || 'insert_reasoning');
                     formData.append('use_persona', config.use_persona);
                     formData.append('persona_name', config.persona_name || '');
+                    formData.append('use_tools', useTools);
+                    formData.append('toolset_mode', toolsetMode);
+                    formData.append('synthesize_tool_count', config.synthesize_tool_count || 8);
+                    formData.append('pattern_mode', config.pattern_mode || 'auto');
+                    formData.append('min_tools', config.min_tools || 6);
+                    formData.append('max_tools', config.max_tools || 12);
+                    formData.append('disable_thinking', !!config.disable_thinking);
+                    if (useTools && toolsetMode === 'custom') {
+                        const tf = document.getElementById('custom_tools_file').files[0];
+                        if (!tf) { alert('Please select a custom tools JSON file.'); return; }
+                        formData.append('custom_tools_file', tf);
+                    }
                     formData.append('eval_split_enabled', !!config.eval_split_enabled);
                     formData.append('eval_split_ratio', config.eval_split_ratio || 0.05);
                     formData.append('llm_settings', JSON.stringify(config.llm_settings));
@@ -2482,6 +2568,129 @@ let currentTool = null;
         }
     }
 
+    // Shared format-gated Tool Calling section for DataConvo / DataThink.
+    function buildToolCallingSectionHTML(prefix, prefFormat, toolCount, opts = {}) {
+        const formatCompatible = (prefFormat === 'chatml' || prefFormat === 'sharegpt');
+        const disabledAttr = formatCompatible ? '' : 'disabled';
+        const bannerHTML = formatCompatible
+            ? ''
+            : `<p style="color: #ff7b72; font-size: 12px; margin: 6px 0 0;">Requires <strong>ChatML</strong> or <strong>ShareGPT</strong> output format (currently <strong>${prefFormat.toUpperCase()}</strong>). Change in <strong>Settings &rarr; Preferences</strong> to enable.</p>`;
+        const probHTML = opts.showTurnProbability ? `
+            <div class="form-group">
+                <label>Tool-Call Turn Probability</label>
+                <input type="number" id="tool_turn_probability" min="0" max="1" step="0.05" value="0.5" ${disabledAttr}>
+                <p style="color: #8a93a2; font-size: 12px; margin-top: 4px;">Chance each follow-up assistant turn invokes tools vs. answering directly.</p>
+            </div>` : '';
+        const patternHTML = opts.showPatternMode ? `
+            <div class="form-group">
+                <label>Trace Pattern Mode</label>
+                <select id="pattern_mode" ${disabledAttr}>
+                    <option value="auto" selected>Auto Mix (single, parallel, multi-hop, error recovery, no-tool)</option>
+                    <option value="single">Single tool call</option>
+                    <option value="parallel">Parallel tool calls</option>
+                    <option value="multi_hop">Multi-hop sequential calls</option>
+                    <option value="error_recovery">Error recovery</option>
+                    <option value="no_tool">No tool (direct answer)</option>
+                </select>
+            </div>` : '';
+        const includeThoughtHTML = opts.hideIncludeThought ? '' : `
+                        <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 6px;">
+                            <input type="checkbox" id="include_thought" checked ${disabledAttr}>
+                            <label for="include_thought" style="margin: 0;">Include brief assistant thought before tool calls</label>
+                        </div>`;
+        return `
+            <div class="form-group" style="border: 1px solid rgba(0, 212, 255, 0.2); border-radius: 6px; padding: 12px; margin-top: 10px;">
+                <input type="hidden" id="${prefix}_format_ok" value="${formatCompatible ? '1' : '0'}">
+                <div style="display: flex; align-items: center; gap: 8px;">
+                    <input type="checkbox" id="use_tools" ${disabledAttr}>
+                    <label for="use_tools" style="margin: 0;">Enable Tool Calling (Phase 3)</label>
+                </div>
+                ${bannerHTML}
+                <div id="${prefix}-tools-options" style="display: none; margin-top: 12px;">
+                    <div class="form-group">
+                        <label>Toolset Mode</label>
+                        <select id="toolset_mode" ${disabledAttr}>
+                            <option value="builtin" selected>Built-in Standard Catalog (${toolCount} tools)</option>
+                            <option value="synthesize">Synthesize Domain Toolset (LLM)</option>
+                            <option value="custom">Upload Custom tools.json</option>
+                        </select>
+                    </div>
+                    <div class="form-group" id="${prefix}-custom-tools-group" style="display: none;">
+                        <label>Custom Toolset (.json)</label>
+                        <input type="file" id="custom_tools_file" accept=".json" ${disabledAttr}>
+                    </div>
+                    <div class="form-group" id="${prefix}-synth-count-group" style="display: none;">
+                        <label>Number of Synthesized Tools</label>
+                        <input type="number" id="synthesize_tool_count" min="2" max="25" value="8" ${disabledAttr}>
+                    </div>
+                    ${patternHTML}
+                    <div class="form-group">
+                        <div style="display: flex; gap: 12px;">
+                            <div style="flex: 1;">
+                                <label>Min Tools Offered / Entry</label>
+                                <input type="number" id="min_tools" min="1" max="50" value="6" ${disabledAttr}>
+                            </div>
+                            <div style="flex: 1;">
+                                <label>Max Tools Offered / Entry</label>
+                                <input type="number" id="max_tools" min="1" max="50" value="12" ${disabledAttr}>
+                            </div>
+                        </div>
+                        <p style="color: #8a93a2; font-size: 12px; margin-top: 4px;">Sizes each entry's <code>tools[]</code> menu (relevant + distractors), not calls made. Keep min &ge; 4.</p>
+                    </div>
+                    ${probHTML}
+                    <div class="form-group">
+                        ${includeThoughtHTML}
+                        <div style="display: flex; align-items: center; gap: 8px;">
+                            <input type="checkbox" id="disable_thinking" ${disabledAttr}>
+                            <label for="disable_thinking" style="margin: 0;">Disable model thinking for trace generation</label>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        `;
+    }
+
+    function initToolCallingSection(prefix) {
+        const cb = document.getElementById('use_tools');
+        const optsDiv = document.getElementById(`${prefix}-tools-options`);
+        const modeSel = document.getElementById('toolset_mode');
+        const customGrp = document.getElementById(`${prefix}-custom-tools-group`);
+        const synthGrp = document.getElementById(`${prefix}-synth-count-group`);
+        const sync = () => {
+            if (optsDiv && cb) optsDiv.style.display = cb.checked ? 'block' : 'none';
+            if (modeSel) {
+                if (customGrp) customGrp.style.display = modeSel.value === 'custom' ? 'block' : 'none';
+                if (synthGrp) synthGrp.style.display = modeSel.value === 'synthesize' ? 'block' : 'none';
+            }
+            validateForm();
+        };
+        if (cb) cb.addEventListener('change', sync);
+        if (modeSel) modeSel.addEventListener('change', sync);
+        sync();
+    }
+
+    function populateToolCallingFields(prefix, config) {
+        const cb = document.getElementById('use_tools');
+        if (cb && config.use_tools !== undefined) cb.checked = !!config.use_tools;
+        const modeSel = document.getElementById('toolset_mode');
+        if (modeSel && config.toolset_mode) modeSel.value = config.toolset_mode;
+        const synthCnt = document.getElementById('synthesize_tool_count');
+        if (synthCnt && config.synthesize_tool_count !== undefined) synthCnt.value = config.synthesize_tool_count;
+        const minT = document.getElementById('min_tools');
+        if (minT && config.min_tools !== undefined) minT.value = config.min_tools;
+        const maxT = document.getElementById('max_tools');
+        if (maxT && config.max_tools !== undefined) maxT.value = config.max_tools;
+        const patSel = document.getElementById('pattern_mode');
+        if (patSel && config.pattern_mode) patSel.value = config.pattern_mode;
+        const prob = document.getElementById('tool_turn_probability');
+        if (prob && config.tool_turn_probability !== undefined) prob.value = config.tool_turn_probability;
+        const inc = document.getElementById('include_thought');
+        if (inc && config.include_thought !== undefined) inc.checked = !!config.include_thought;
+        const dis = document.getElementById('disable_thinking');
+        if (dis && config.disable_thinking !== undefined) dis.checked = !!config.disable_thinking;
+        initToolCallingSection(prefix);
+    }
+
     // Shared restore for the eval-split fields present on every tool's form.
     function populateEvalSplitFields(config) {
         const checkbox = document.getElementById('eval_split_enabled');
@@ -2606,6 +2815,7 @@ let currentTool = null;
 
     function populateDataThinkForm(config) {
         populateEvalSplitFields(config);
+        populateToolCallingFields('datathink', config);
         const saveIntervalInput = document.getElementById('save_interval');
         if (saveIntervalInput && config.save_interval) {
             saveIntervalInput.value = config.save_interval;
@@ -2636,6 +2846,7 @@ let currentTool = null;
 
     function populateDataConvoForm(config) {
         populateEvalSplitFields(config);
+        populateToolCallingFields('dataconvo', config);
         const saveIntervalInput = document.querySelector('input[name="save_interval"]');
         if (saveIntervalInput && config.save_interval) {
             saveIntervalInput.value = config.save_interval;
@@ -2960,7 +3171,7 @@ let currentTool = null;
                     alert('Preferences saved!');
                 }
                 if (typeof loadJobs === 'function') loadJobs(); // refresh the visible job list if any were deleted
-                if (currentTool && currentTool.id === 'datacall') {
+                if (currentTool && (currentTool.id === 'datacall' || currentTool.id === 'dataconvo' || currentTool.id === 'datathink')) {
                     showToolConfig(currentTool, true);
                 }
             } catch (e) {

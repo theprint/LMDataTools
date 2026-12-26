@@ -18,6 +18,8 @@ from datacore.tools.schema import (
     validate_trace,
     to_chatml_entry,
     to_sharegpt_entry,
+    chatml_entry_to_sharegpt,
+    sharegpt_entry_to_chatml,
 )
 from datacore.tools.registry import get_tool, list_tools, load_toolset, all_tool_names
 from datacore.tools.metrics import (
@@ -33,6 +35,7 @@ from datacore.tools.synthesizer import (
     TraceSynthesizer,
     select_tools_for_prompt,
     synthesize_toolset,
+    resolve_catalog,
     plan_to_trace,
     check_pattern_conformance,
     check_trace_quality,
@@ -47,6 +50,8 @@ __all__ = [
     "validate_trace",
     "to_chatml_entry",
     "to_sharegpt_entry",
+    "chatml_entry_to_sharegpt",
+    "sharegpt_entry_to_chatml",
     "get_tool",
     "list_tools",
     "load_toolset",
@@ -61,6 +66,7 @@ __all__ = [
     "TraceSynthesizer",
     "select_tools_for_prompt",
     "synthesize_toolset",
+    "resolve_catalog",
     "plan_to_trace",
     "check_pattern_conformance",
     "check_trace_quality",

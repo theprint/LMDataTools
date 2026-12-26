@@ -894,10 +894,37 @@ async def run_datathink(
     persona_name: Optional[str] = Form(None),
     eval_split_enabled: bool = Form(False),
     eval_split_ratio: float = Form(0.05),
+    use_tools: bool = Form(False),
+    toolset_mode: str = Form("builtin"),
+    synthesize_tool_count: int = Form(8),
+    pattern_mode: str = Form("auto"),
+    min_tools: int = Form(6),
+    max_tools: int = Form(12),
+    disable_thinking: bool = Form(False),
     llm_settings: str = Form(...),
-    file: UploadFile = File(...)
+    file: UploadFile = File(...),
+    custom_tools_file: Optional[UploadFile] = File(None),
 ):
-    """Start DataThink job."""
+    """Start DataThink job (with optional Phase 3C inline <think> + tool calling)."""
+    pref_fmt = get_global_pref("preferred_output_format", "qa")
+    if use_tools and pref_fmt not in ("chatml", "sharegpt"):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Tool calling in DataThink requires ChatML or ShareGPT output format. "
+                "Change Preferred Output Format in Settings -> Preferences."
+            ),
+        )
+    if use_tools and toolset_mode == "custom" and (not custom_tools_file or not custom_tools_file.filename):
+        raise HTTPException(
+            status_code=400,
+            detail="A custom tools JSON file is required when toolset_mode is 'custom'.",
+        )
+
+    min_tools = max(1, int(min_tools))
+    max_tools = max(min_tools, int(max_tools))
+    synthesize_tool_count = max(2, int(synthesize_tool_count))
+
     job_id = generate_job_id()
 
     config_dict = {
@@ -911,6 +938,15 @@ async def run_datathink(
         "persona_name": persona_name,
         "eval_split_enabled": eval_split_enabled,
         "eval_split_ratio": eval_split_ratio,
+        "output_format": pref_fmt,
+        "use_tools": bool(use_tools),
+        "toolset_mode": toolset_mode,
+        "custom_tools_file": "custom_tools.json" if (use_tools and toolset_mode == "custom") else "",
+        "synthesize_tool_count": synthesize_tool_count,
+        "pattern_mode": pattern_mode,
+        "min_tools": min_tools,
+        "max_tools": max_tools,
+        "disable_thinking": bool(disable_thinking),
         "llm_concurrency": get_global_pref("llm_concurrency", 8),
         "decontamination_enabled": get_global_pref("decontamination_enabled", False),
         "import_path": "import",
@@ -927,6 +963,10 @@ async def run_datathink(
     with open(os.path.join(import_dir, file.filename), "wb") as buffer:
         shutil.copyfileobj(file.file, buffer)
 
+    if use_tools and toolset_mode == "custom" and custom_tools_file and custom_tools_file.filename:
+        with open(os.path.join(import_dir, "custom_tools.json"), "wb") as buffer:
+            shutil.copyfileobj(custom_tools_file.file, buffer)
+
     # Save user settings for next time
     settings_to_save = {
         "save_interval": save_interval,
@@ -935,7 +975,14 @@ async def run_datathink(
         "reasoning_level": reasoning_level,
         "think_mode": think_mode,
         "use_persona": use_persona,
-        "persona_name": persona_name
+        "persona_name": persona_name,
+        "use_tools": bool(use_tools),
+        "toolset_mode": toolset_mode,
+        "synthesize_tool_count": synthesize_tool_count,
+        "pattern_mode": pattern_mode,
+        "min_tools": min_tools,
+        "max_tools": max_tools,
+        "disable_thinking": bool(disable_thinking),
     }
     save_user_settings("datathink", settings_to_save)
 
@@ -952,10 +999,41 @@ async def run_dataconvo(
     persona_name: Optional[str] = Form(None),
     eval_split_enabled: bool = Form(False),
     eval_split_ratio: float = Form(0.05),
+    use_tools: bool = Form(False),
+    toolset_mode: str = Form("builtin"),
+    synthesize_tool_count: int = Form(8),
+    min_tools: int = Form(6),
+    max_tools: int = Form(12),
+    tool_turn_probability: float = Form(0.5),
+    include_thought: bool = Form(True),
+    disable_thinking: bool = Form(False),
     llm_settings: str = Form(...),
-    file: UploadFile = File(...)
+    file: UploadFile = File(...),
+    custom_tools_file: Optional[UploadFile] = File(None),
 ):
-    """Start DataConvo job."""
+    """Start DataConvo job (with optional Phase 3B multi-turn tool calling)."""
+    pref_fmt = get_global_pref("preferred_output_format", "sharegpt")
+    if use_tools and pref_fmt not in ("chatml", "sharegpt"):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Tool calling in DataConvo requires ChatML or ShareGPT output format. "
+                "Change Preferred Output Format in Settings -> Preferences."
+            ),
+        )
+    output_format = pref_fmt if pref_fmt in ("chatml", "sharegpt") else "sharegpt"
+
+    if use_tools and toolset_mode == "custom" and (not custom_tools_file or not custom_tools_file.filename):
+        raise HTTPException(
+            status_code=400,
+            detail="A custom tools JSON file is required when toolset_mode is 'custom'.",
+        )
+
+    min_tools = max(1, int(min_tools))
+    max_tools = max(min_tools, int(max_tools))
+    synthesize_tool_count = max(2, int(synthesize_tool_count))
+    tool_turn_probability = max(0.0, min(1.0, float(tool_turn_probability)))
+
     job_id = generate_job_id()
     config_dict = {
         "dataset_name": dataset_name,
@@ -965,6 +1043,16 @@ async def run_dataconvo(
         "persona_name": persona_name,
         "eval_split_enabled": eval_split_enabled,
         "eval_split_ratio": eval_split_ratio,
+        "output_format": output_format,
+        "use_tools": bool(use_tools),
+        "toolset_mode": toolset_mode,
+        "custom_tools_file": "custom_tools.json" if (use_tools and toolset_mode == "custom") else "",
+        "synthesize_tool_count": synthesize_tool_count,
+        "min_tools": min_tools,
+        "max_tools": max_tools,
+        "tool_turn_probability": tool_turn_probability,
+        "include_thought": bool(include_thought),
+        "disable_thinking": bool(disable_thinking),
         "llm_concurrency": get_global_pref("llm_concurrency", 8),
         "decontamination_enabled": get_global_pref("decontamination_enabled", False),
         "file": file.filename,
@@ -979,12 +1067,24 @@ async def run_dataconvo(
     with open(os.path.join(import_dir, file.filename), "wb") as buffer:
         shutil.copyfileobj(file.file, buffer)
 
+    if use_tools and toolset_mode == "custom" and custom_tools_file and custom_tools_file.filename:
+        with open(os.path.join(import_dir, "custom_tools.json"), "wb") as buffer:
+            shutil.copyfileobj(custom_tools_file.file, buffer)
+
     # Save user settings for next time
     settings_to_save = {
         "save_interval": save_interval,
         "round_weights": round_weights,
         "use_persona": use_persona,
-        "persona_name": persona_name
+        "persona_name": persona_name,
+        "use_tools": bool(use_tools),
+        "toolset_mode": toolset_mode,
+        "synthesize_tool_count": synthesize_tool_count,
+        "min_tools": min_tools,
+        "max_tools": max_tools,
+        "tool_turn_probability": tool_turn_probability,
+        "include_thought": bool(include_thought),
+        "disable_thinking": bool(disable_thinking),
     }
     save_user_settings("dataconvo", settings_to_save)
 
