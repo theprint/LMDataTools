@@ -2,6 +2,10 @@
 
 This is a collection of data synthesis tools for generating training data for fine-tuning Large Language Models (LLMs). It provides an intuitive interface to run and manage various data generation tasks, from creating persona-based datasets to scraping web content for Q&A pairs.
 
+[![LM Data Tools — Watch the Trailer](docs/images/lmdatatools-trailer-thumb.jpg)](https://youtu.be/ctGEgq_3W80)
+
+> **[▶ Watch the 84-second trailer on YouTube](https://youtu.be/ctGEgq_3W80)** — see how one prompt moves through all 10 pipelines into a verified, fine-tune-ready dataset.
+
 ## Features
 
 *   **Web-Based UI**: A clean and simple interface built with FastAPI to configure and run data synthesis jobs.
